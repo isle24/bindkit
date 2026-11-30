@@ -18,6 +18,9 @@ bindconsole/bindkit_connections.py
 bindconsole/bindkit_imports.py
 bindconsole/bindkit_orchestration.py
 bindconsole/bindkit_privilege.py
+bindconsole/bindkit_sessions.py
+bindconsole/bindkit_ssh_terminal.py
+bindconsole/bindkit_db_terminal.py
 bindconsole/bindkit_pending.py
 bindconsole/bindkit_password.py
 bindconsole/bindkit_askpass.py
@@ -29,6 +32,12 @@ bindconsole/web/api.js
 bindconsole/web/ui.js
 bindconsole/web/app.js
 bindconsole/web/pages.js
+bindconsole/web/terminals.js
+bindconsole/web/vendor/xterm-6.0.0/xterm.js
+bindconsole/web/vendor/xterm-6.0.0/xterm.css
+bindconsole/web/vendor/xterm-6.0.0/LICENSE
+bindconsole/web/vendor/addon-fit-0.11.0/addon-fit.js
+bindconsole/web/vendor/addon-fit-0.11.0/LICENSE
 bindconsole/tests/backend/test_console.py
 bindconsole/tests/backend/fake_handlers.py
 bindconsole/tests/backend/integration_real_policy.py
@@ -68,6 +77,10 @@ tests/test_connections.py
 tests/test_imports.py
 tests/test_install_integrations.py
 tests/test_privilege.py
+tests/test_sessions.py
+tests/test_ssh_terminal.py
+tests/test_db_sessions.py
+tests/test_native_terminals.py
 tests/test_pending_connections.py
 tests/test_xshell_crypto.py
 tests/test_vault.py

@@ -60,7 +60,8 @@ def run_suite(args, env, timeout=180):
 def main():
     with tempfile.TemporaryDirectory(prefix='bindkit-test-home-') as home:
         env = dict(os.environ, HOME=home, PYTHONDONTWRITEBYTECODE='1', PYTHONUNBUFFERED='1')
-        for name in ('BINDCONSOLE_HOME', 'DBBIND_CONFIG', 'DBBIND_MYSQL', 'DBBIND_PSQL', 'DBBIND_SQLITE3'):
+        for name in ('BINDCONSOLE_HOME', 'DBBIND_CONFIG', 'DBBIND_MYSQL', 'DBBIND_PSQL', 'DBBIND_SQLITE3',
+                     'CODEX_THREAD_ID', 'BINDKIT_AGENT_ID'):
             env.pop(name, None)
         for args in COMMANDS:
             print('\nRunning: python3 ' + ' '.join(args), flush=True)

@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -157,20 +158,6 @@ def wait_up(client, timeout=20):
             return True
         time.sleep(0.2)
     return False
-
-
-def local_lan_ip():
-    """探测本机局域网 IPv4（UDP connect 不会真的发包）。"""
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.connect(("8.8.8.8", 80))
-            ip = sock.getsockname()[0]
-        finally:
-            sock.close()
-        return ip if ip and not ip.startswith("127.") else None
-    except OSError:
-        return None
 
 
 def run(cmd, home, inp=None, timeout=90):
@@ -453,7 +440,9 @@ def test_lan_mode():
         skip("通过 LAN URL 访问", "本机未检测到局域网 IPv4")
 
     # --- 绑定「本机某个具体局域网 IP」 ---
-    lan_ip = local_lan_ip()
+    # Reuse the console's advertised and directly exercised LAN interface.
+    # A machine's outbound UDP route may instead point into a split-tunnel VPN.
+    lan_ip = urllib.parse.urlsplit(lan_urls[0]).hostname if lan_urls else None
     if lan_ip:
         port_ip = free_port()
         home_ip = make_home("db")[0]      # 新 HOME：secret.json 不存在，才需要 setup token

@@ -326,6 +326,32 @@ class PendingConsoleTests(unittest.TestCase):
         row = self.ssh.load_state()['servers']['demo']; self.assertTrue(result['ok'])
         self.assertEqual(self.vault.values[row['login_credential_ref']], 'synthetic-login')
         self.assertTrue(self.ssh.console_ssh_get('demo')['has_login_credential']); self.assertNotIn('opaque-', json.dumps(result))
+
+    def test_retained_password_provenance_follows_only_its_verified_bootstrap_target(self):
+        self.ssh.ensure_dirs()
+        key = Path(self.ssh.KEYS_DIR) / 'demo'; key.write_text('synthetic')
+        for auth in ('password', 'private_key'):
+            name = 'fixture-' + auth
+            row = self.ssh._record(name, 'example.invalid', 'operator', 22, str(key),
+                                   'fake', 'ed25519', False, None, 'generated', True)
+            def create(body):
+                state = self.ssh.load_state(); state['servers'][name] = row; self.ssh.save_state(state)
+                return {'ok': True, 'name': name, 'id': row['id'], 'auth': auth}
+            with patch.object(self.ssh, '_console_ssh_create', side_effect=create):
+                self.ssh.console_ssh_create(dict(name=name, host='example.invalid', user='operator',
+                    password='synthetic-login', preserve_password=True, auth_type='key'))
+            saved = self.ssh.load_state()['servers'][name]
+            available = self.ssh.console_ssh_get(name).get('has_sudo_login_fallback')
+            self.assertIs(available, auth == 'password')
+            if auth == 'password':
+                self.assertTrue(saved.get('login_credential_binding'))
+                for field, replacement in (('id', 'other'), ('host', 'different.invalid'), ('port', 2222),
+                                           ('user', 'other'), ('login_credential_ref', 'different')):
+                    changed = dict(saved, **{field: replacement})
+                    self.assertFalse(connections.public_credential_status(changed)['has_sudo_login_fallback'])
+                historically_unbound = dict(saved)
+                historically_unbound.pop('login_credential_binding')
+                self.assertFalse(connections.public_credential_status(historically_unbound)['has_sudo_login_fallback'])
     def test_failed_verified_create_removes_staged_secret(self):
         with patch.object(self.ssh, '_console_ssh_create', side_effect=RuntimeError('synthetic')):
             with self.assertRaises(Exception): self.ssh.console_ssh_create({'name': 'demo', 'host': 'example.invalid', 'password': 'synthetic-login', 'preserve_password': True, 'auth_type': 'key'})

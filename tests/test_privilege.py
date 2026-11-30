@@ -28,6 +28,9 @@ if mode == 'tty':
     sys.stderr.write('sudo: sorry, you must have a tty to run sudo\n'); sys.exit(1)
 if mode == 'unknown': sys.exit(255)
 if mode == 'timeout': time.sleep(4)
+if mode == 'prompt_after_start':
+    sys.stderr.write(start + '\n' + prompt); sys.stderr.flush()
+    sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(0)
 if mode in ('password','wrong','disconnect_after_password'):
     sys.stderr.write(prompt); sys.stderr.flush()
     password = sys.stdin.buffer.readline()
@@ -124,5 +127,44 @@ class ExecutionTests(unittest.TestCase):
     def test_nopasswd_prompt_never_fetches_keyring(self):
         self.server['sudo_auth']='nopasswd'; v=Vault()
         r=self.run_mode('password',v); self.assertEqual(v.reads,0); self.assertFalse(r['started'])
+
+    def test_login_password_fallback_is_bound_to_verified_password_connection(self):
+        self.server.update(auth_type='password', installed=True, verification_status='verified',
+                           login_credential_ref='login-ref', sudo_auth='none', sudo_credential_ref=None)
+        with patch.object(Vault, 'get', autospec=True, return_value='synthetic-sudo') as lookup:
+            self.assertEqual(self.run_mode('password')['stdout'], 'payload\n')
+            self.assertEqual([call.args[1] for call in lookup.call_args_list], ['login-ref'])
+            for change in ({'installed': False}, {'verification_status': 'pending'}, {'auth_type': 'key'},
+                           {'sudo_auth': 'nopasswd'}):
+                with self.subTest(change=change), patch.dict(self.server, change):
+                    self.assertFalse(self.run_mode('password')['started'])
+            self.assertEqual(lookup.call_count, 1)
+            self.assertTrue(self.run_mode('cached')['started'])
+            self.assertEqual(lookup.call_count, 1)
+
+    def test_explicit_wrong_password_never_falls_back_to_login_ref(self):
+        self.server.update(auth_type='password', installed=True, verification_status='verified',
+                           login_credential_ref='login-ref')
+        with patch.object(Vault, 'get', autospec=True, return_value='synthetic-sudo') as lookup:
+            self.assertEqual(self.run_mode('wrong')['error']['code'], 'AUTHENTICATION_FAILED')
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], ['ref'])
+
+    def test_verified_key_bootstrap_ref_is_used_only_with_matching_endpoint_proof(self):
+        import bindkit_password
+        self.assertTrue(hasattr(bindkit_password, 'login_credential_binding'), 'bootstrap proof must bind the endpoint')
+        self.server.update(auth_type='key', id='fixture', installed=True, verification_status='verified',
+                           login_credential_ref='login-ref', sudo_auth='none', sudo_credential_ref=None)
+        self.server['login_credential_binding'] = bindkit_password.login_credential_binding(self.server)
+        with patch.object(Vault, 'get', autospec=True, return_value='synthetic-sudo') as lookup:
+            self.assertEqual(self.run_mode('password')['stdout'], 'payload\n')
+            self.server['host'] = 'other.invalid'
+            self.assertFalse(self.run_mode('password')['started'])
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], ['login-ref'])
+
+    def test_prompt_printed_by_command_after_start_never_reads_credential(self):
+        vault = Vault()
+        result = self.run_mode('prompt_after_start', vault)
+        self.assertEqual(vault.reads, 0)
+        self.assertEqual(result['stdout'], 'payload\n')
 
 if __name__=='__main__': unittest.main()

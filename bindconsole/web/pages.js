@@ -36,6 +36,8 @@
 
   var ACTION_LABELS = {
     sudo: 'sudo',
+    sudo_batch: '批量提权',
+    terminal_open: '手动 SSH 终端',
     write: '写入',
     ddl: 'DDL'
   };
@@ -407,6 +409,8 @@
       hasEncryptedLogin: raw.has_encrypted_login === true,
       sudoAuth: raw.sudo_auth || 'none',
       hasSudoCredential: raw.has_sudo_credential === true,
+      hasSudoLoginFallback: raw.has_sudo_login_fallback === true || (raw.has_sudo_login_fallback === undefined &&
+        raw.auth_type === 'password' && raw.has_login_credential === true && raw.usable === true),
       keychain: raw.keychain || {},
       allowedUsers: raw.allowed_users || [],
       fingerprint: raw.fingerprint || '',
@@ -423,6 +427,19 @@
     if (!source) return UI.el('span', { 'class': 'cell-muted', text: '—' });
     var chip = UI.chip(source, SOURCE_LABELS[source] || source);
     return chip;
+  }
+
+  function sudoCredentialLabel(server) {
+    if (server.sudoAuth === 'nopasswd') return '远端 NOPASSWD';
+    if (server.hasSudoCredential) return '已保存独立 sudo 密码';
+    if (server.hasSudoLoginFallback) return '使用本连接的登录密码';
+    return '没有可用的 sudo 密码';
+  }
+
+  function terminalButton(alias, usable, ctx, label) {
+    var btn = UI.btnLink(label, { testid: 'terminal-' + alias, disabled: usable !== true });
+    btn.addEventListener('click', function () { return BC.terminals.openFromRow(alias, btn, ctx); });
+    return btn;
   }
 
   function serversPage(view, ctx) {
@@ -533,7 +550,7 @@
         },
         {
           label: 'sudo 策略',
-          render: function (row) { return UI.el('div', {}, [sudoBadge(row.server.sudo), UI.el('div', { 'class': 'field-help', text: row.server.sudoAuth === 'keyring' ? (row.server.hasSudoCredential ? '钥匙串凭据已设置' : '钥匙串凭据未设置') : (row.server.sudoAuth === 'nopasswd' ? 'NOPASSWD' : '未配置认证') })]); }
+          render: function (row) { return UI.el('div', {}, [sudoBadge(row.server.sudo), UI.el('div', { 'class': 'field-help', text: sudoCredentialLabel(row.server) })]); }
         },
         {
           label: '最近测试',
@@ -554,7 +571,7 @@
             });
             var delBtn = UI.btnLink('删除', { danger: true, testid: 'delete-' + s.name });
             delBtn.addEventListener('click', function () { deleteServer(s); });
-            var actions = UI.el('span', {}, [testBtn, editBtn]);
+            var actions = UI.el('span', {}, [terminalButton(s.name, s.usable, ctx, '终端'), testBtn, editBtn]);
             if (s.hasEncryptedLogin) {
               var unlockBtn = UI.btnLink('解锁 Xshell 密码', { testid: 'unlock-' + s.name });
               unlockBtn.addEventListener('click', function () { openUnlockServer(s); });
@@ -726,16 +743,30 @@
         { value: 'allow', label: 'allow — 直接放行' }, { value: 'ask', label: 'ask — 需要审批' }, { value: 'deny', label: 'deny — 一律拒绝' }
       ] });
       var sudoAuth = UI.selectInput({ value: server.sudoAuth, testid: 'f-sudo-auth', options: [
-        { value: 'none', label: '未配置 sudo 认证' }, { value: 'keyring', label: '系统钥匙串密码' }, { value: 'nopasswd', label: '远端已配置 NOPASSWD' }
+        { value: 'none', label: '使用本连接的登录密码（如有）' }, { value: 'keyring', label: '优先使用独立 sudo 密码' }, { value: 'nopasswd', label: '远端已配置 NOPASSWD' }
       ] });
-      var sudoPassword = UI.textInput({ type: 'password', autocomplete: 'new-password', placeholder: '留空保留已存密码', testid: 'f-sudo-password' });
-      var clearSudo = UI.checkboxInput('清除已保存的 sudo 密码', { testid: 'f-clear-sudo-password' });
+      var sudoPassword = UI.textInput({ type: 'password', autocomplete: 'new-password', placeholder: server.hasSudoCredential ? '留空保留现有独立密码' : '可选', testid: 'f-sudo-password' });
+      var clearSudo = UI.checkboxInput('清除已保存的独立 sudo 密码', { testid: 'f-clear-sudo-password' });
       var keychain = server.keychain;
       var status = UI.el('div', { 'class': keychain.available ? 'field-help' : 'warn-banner', text:
-        (server.hasSudoCredential ? 'sudo 密码已保存。' : '尚未保存 sudo 密码。') +
+        sudoCredentialLabel(server) + '。' +
         (keychain.available ? ' 系统钥匙串可用' + (keychain.backend ? '：' + keychain.backend : '') : ' 系统钥匙串不可用：' + (keychain.reason || '请安装或解锁钥匙串后重试') + '。可运行 bash install.sh --with-integrations 安装集成依赖。')
       });
-      sudoPassword.disabled = !keychain.available;
+      function updateSudoField() {
+        sudoPassword.disabled = !keychain.available || sudoAuth.value === 'nopasswd' || clearSudo.input.checked;
+        if (sudoPassword.disabled) sudoPassword.value = '';
+      }
+      sudoAuth.addEventListener('change', function () {
+        if (sudoAuth.value === 'keyring') clearSudo.input.checked = false;
+        else sudoPassword.value = '';
+        updateSudoField();
+      });
+      clearSudo.input.addEventListener('change', function () {
+        if (clearSudo.input.checked && sudoAuth.value === 'keyring') sudoAuth.value = 'none';
+        updateSudoField();
+      });
+      sudoPassword.addEventListener('input', function () { if (sudoPassword.value) sudoAuth.value = 'keyring'; });
+      updateSudoField();
       var users = searchableChoices(server.allowedUsers, 'f-allowed-users');
       var usersStatus = UI.el('div', { 'class': 'field-help', 'aria-live': 'polite' });
       var discover = UI.button({ label: '刷新远端账号', small: true, testid: 'f-discover-users', onClick: discoverUsers });
@@ -767,11 +798,11 @@
         body: [
           UI.el('div', { 'class': 'form-grid' }, [UI.field('主机', host, { required: true }), UI.field('端口', port)]),
           UI.field('SSH 登录用户', user, { required: true }),
-          UI.field('SSH 登录密码', loginPassword, { help: server.authType === 'password' ? '更新本机保存的登录密码，留空保留；它与 sudo 提权密码独立。' : '密钥连接可用登录密码重新绑定公钥；密码和私钥只填写一种。' }),
+          UI.field('SSH 登录密码', loginPassword, { help: server.authType === 'password' ? '更新本机保存的登录密码。留空保留现有密码。' : '密钥连接可用登录密码重新绑定公钥；密码和私钥只填写一种。' }),
           UI.field('替换 SSH 私钥', privateKey, { help: '仅粘贴密钥内容。验证通过后才替换；原密钥不会自动吊销。' }),
           UI.el('h3', { 'class': 'section-title', text: 'sudo 提权' }), status,
           UI.field('sudo 策略', sudo), UI.field('sudo 认证', sudoAuth),
-          UI.field('sudo 密码', sudoPassword, { help: '仅保存到系统钥匙串，不会回填。NOPASSWD 需要在远端预先配置。' }), clearSudo.wrap,
+          UI.field('独立 sudo 密码', sudoPassword, { help: '留空保留现有独立密码。没有独立密码时，受管 sudo 可使用已验证且绑定到当前账号的登录密码。NOPASSWD 使用远端免密规则。' }), clearSudo.wrap,
           UI.field('允许免身份审批的普通账号', users.el), discover, usersStatus,
           UI.field('审批有效期（秒）', ttl, { help: '留空使用默认值；范围 60–86400。' }), UI.field('备注', note)
         ],
@@ -785,6 +816,8 @@
         },
         onSubmit: function (api) {
           var bodyData = { host: host.value.trim(), user: user.value.trim(), port: Number(port.value), sudo: sudo.value, sudo_auth: sudoAuth.value, allowed_users: users.values(), note: note.value.trim() };
+          if (bodyData.sudo_auth === 'keyring' && !sudoPassword.value &&
+              (!server.hasSudoCredential || clearSudo.input.checked)) bodyData.sudo_auth = 'none';
           if (ttl.value.trim()) bodyData.approval_ttl_s = Number(ttl.value);
           if (loginPassword.value) bodyData.login_password = loginPassword.value;
           if (privateKey.value.trim()) bodyData.private_key = privateKey.value.trim();
@@ -1047,7 +1080,7 @@
             editBtn.addEventListener('click', function () { openEditDatabase(db); });
             var delBtn = UI.btnLink('删除', { danger: true, testid: 'delete-' + db.alias });
             delBtn.addEventListener('click', function () { deleteDatabase(db); });
-            return UI.el('span', {}, [testBtn, editBtn, delBtn]);
+            return UI.el('span', {}, [terminalButton(db.alias, db.usable, ctx, 'SQL 终端'), testBtn, editBtn, delBtn]);
           }
         }
       ], rows);
@@ -1424,6 +1457,7 @@
       alias: raw.alias || '',
       action: raw.action || '',
       target: raw.target || '',
+      scope: sessionApproval(raw.action) ? parseApprovalScope(raw) : null,
       requester: raw.requester || '',
       createdAt: raw.created_at || '',
       expiresAt: raw.expires_at || '',
@@ -1448,6 +1482,54 @@
     return UI.badge(item[0], item[1]);
   }
 
+  function sessionApproval(action) { return action === 'sudo_batch' || action === 'terminal_open'; }
+
+  function parseApprovalScope(approval) {
+    var target;
+    try { target = JSON.parse(approval.target); } catch (error) { return null; }
+    var batch = approval.action === 'sudo_batch';
+    if (!target || target.version !== 2 || !target.connection || typeof target.connection.host !== 'string' ||
+        !target.connection.host || typeof target.target_user !== 'string' || !target.target_user) return null;
+    if ((!batch || target.session !== undefined) && (typeof target.session !== 'string' || !target.session)) return null;
+    if (batch && (!Array.isArray(target.commands) || !target.commands.length ||
+        !target.commands.every(function (command) { return typeof command === 'string' && command.trim(); }))) return null;
+    return target;
+  }
+
+  function approvalTarget(approval) {
+    if (!sessionApproval(approval.action)) {
+      return UI.el('pre', { 'class': 'approval-target', text: approval.target || '—' });
+    }
+    var target = approval.scope;
+    if (!target) return UI.el('p', { 'class': 'approval-note', text: '授权范围不完整。请拒绝这条记录，让发起人重新提交。' });
+    var batch = approval.action === 'sudo_batch';
+    var connection = target.connection;
+    var host = connection.host || approval.alias;
+    if (host.indexOf(':') !== -1 && host[0] !== '[') host = '[' + host + ']';
+    var destination = (connection.user ? connection.user + '@' : '') + host + (connection.port ? ':' + connection.port : '');
+    var account = target.target_user + (Number.isInteger(target.target_uid) ? ' · UID ' + target.target_uid : (batch ? ' · UID 未解析' : ''));
+    var details = UI.el('div', { 'class': 'approval-scope' });
+    if (!batch) {
+      details.appendChild(UI.el('p', { text: '批准后，发起人可在 ' + approval.alias +
+        ' 的手动终端直接输入命令，包括 sudo -i。提权取决于远端 sudo 配置，此授权持续到该会话关闭。' }));
+    }
+    var facts = UI.el('dl', { 'class': 'approval-bindings' });
+    var fields = [[batch ? '执行账号' : '登录账号', account], ['绑定连接', destination]];
+    if (target.session) fields.push(['会话', target.session]);
+    fields.forEach(function (entry) {
+      facts.appendChild(UI.el('dt', { text: entry[0] }));
+      facts.appendChild(UI.el('dd', { text: entry[1] }));
+    });
+    details.appendChild(facts);
+    if (batch) {
+      details.appendChild(UI.el('strong', { text: '按顺序执行 ' + target.commands.length + ' 条命令' }));
+      var steps = UI.el('ol', { 'class': 'approval-commands' });
+      target.commands.forEach(function (command) { steps.appendChild(UI.el('li', {}, [UI.el('pre', { text: command })])); });
+      details.appendChild(steps);
+    }
+    return details;
+  }
+
   function approvalsPage(view, ctx) {
     var pageRoot = UI.el('div');
     view.appendChild(pageRoot);
@@ -1459,7 +1541,7 @@
 
     var head = UI.pageHeader({
       title: '审批中心',
-      sub: 'AI 发起的 sudo / 写入 / DDL 操作在这里人工放行。批准后 AI 重试同一命令即可执行；拒绝后需重新申请。',
+      sub: '核对 SSH 终端、提权命令和数据库操作的授权范围。批准后，发起人可重新提交原操作。',
       actions: [
         tabs,
         UI.button({ label: '刷新', variant: 'ghost', small: true, testid: 'btn-refresh', onClick: function () { load(true); } })
@@ -1555,9 +1637,13 @@
         return btn;
       }
 
-      row.appendChild(makeBtn('批准（一次性）', 'approve-once-' + approval.id, { consumes: 1 }));
-      row.appendChild(makeBtn('批准 5 分钟', 'approve-ttl-' + approval.id, { ttl_s: 300 }));
-      row.appendChild(makeBtn('批准 10 次', 'approve-consumes-' + approval.id, { consumes: 10 }));
+      if (!sessionApproval(approval.action) || approval.scope) {
+        row.appendChild(makeBtn('批准（一次性）', 'approve-once-' + approval.id, { consumes: 1 }));
+      }
+      if (!sessionApproval(approval.action)) {
+        row.appendChild(makeBtn('批准 5 分钟', 'approve-ttl-' + approval.id, { ttl_s: 300 }));
+        row.appendChild(makeBtn('批准 10 次', 'approve-consumes-' + approval.id, { consumes: 10 }));
+      }
       row.appendChild(UI.el('span', { 'class': 'spacer' }));
       var rejectBtn = UI.button({ label: '拒绝', variant: 'danger', small: true, testid: 'reject-' + approval.id });
       rejectBtn.addEventListener('click', function () { openReject(approval); });
@@ -1573,8 +1659,8 @@
         body.appendChild(emptyPage(
           filterStatus === 'pending' ? '没有待审批的操作' : '还没有审批单',
           filterStatus === 'pending'
-            ? '当 AI 触发了需要审批的 sudo / 写入 / DDL 操作时，这里会出现对应审批单。页面每 5 秒自动刷新。'
-            : 'AI 触发审批后，审批单会出现在这里。'
+            ? '需要人工放行的操作会出现在这里，页面每 5 秒刷新。'
+            : '首次发起审批后，可在这里查看记录。'
         ));
         return;
       }
@@ -1590,7 +1676,7 @@
 
         var top = UI.el('div', { 'class': 'approval-top' });
         if (approval.tool) top.appendChild(UI.badge(approval.tool, approval.tool === 'db' ? 'purple' : 'blue', { plain: true }));
-        top.appendChild(UI.badge(approval.action || '—', approval.action === 'ddl' ? 'red' : (approval.action === 'write' ? 'amber' : 'blue'), {
+        top.appendChild(UI.badge(ACTION_LABELS[approval.action] || approval.action || '—', approval.action === 'ddl' ? 'red' : (approval.action === 'write' ? 'amber' : 'blue'), {
           plain: true,
           title: ACTION_LABELS[approval.action] || approval.action
         }));
@@ -1601,7 +1687,7 @@
         top.appendChild(countdownEl);
         card.appendChild(top);
 
-        card.appendChild(UI.el('pre', { 'class': 'approval-target', text: approval.target || '—' }));
+        card.appendChild(approvalTarget(approval));
 
         var meta = UI.el('div', { 'class': 'approval-meta' });
         meta.appendChild(UI.el('span', { text: '创建 ' + UI.fmtDateTime(approval.createdAt) }));
@@ -1632,7 +1718,7 @@
         submitLabel: '确认拒绝',
         danger: true,
         body: [
-          UI.el('p', { 'class': 'text-2', text: '拒绝后该请求立即失效，AI 需要用新的请求重新申请。' }),
+          UI.el('p', { 'class': 'text-2', text: '拒绝后该请求立即失效。若仍要执行，发起人需重新申请。' }),
           UI.field('备注（可选）', note)
         ],
         onSubmit: function (api) {

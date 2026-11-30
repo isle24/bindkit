@@ -42,6 +42,7 @@ import shutil
 import sqlite3 as sqlite_mod
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -988,7 +989,8 @@ def scan_sql(sql, engine="mysql"):
             i += 1
             sig_end = i
             continue
-        if sql.startswith("--", i):
+        if sql.startswith("--", i) and (engine != "mysql" or i + 2 == n
+                                        or sql[i + 2].isspace() or ord(sql[i + 2]) < 32):
             line_comment = True
             i += 2
             continue
@@ -2937,7 +2939,8 @@ def load_policy_module(required=False):
         return None
 
 
-def _policy_gate_db(rec, sql, requested_write, requested_unsafe, operation="exec", refresh_record=None):
+def _policy_gate_db(rec, sql, requested_write, requested_unsafe, operation="exec", refresh_record=None,
+                    session_id=None, requester="ai"):
     """Deterministic policy first; optional AI can only fill its pending approval."""
     # Apply command flags before a gate can consume a previously approved request.
     check_client_metacommands(sql, rec["engine"])
@@ -2950,21 +2953,26 @@ def _policy_gate_db(rec, sql, requested_write, requested_unsafe, operation="exec
             import bindkit_orchestration as orchestration
         except ImportError:
             orchestration = None
-        context = {"connection": orchestration.connection_context(rec, "db"), "operation": operation} if orchestration else None
+        def connection(record):
+            identity = orchestration.connection_context(record, "db")
+            if session_id:
+                identity["session_id"] = session_id
+            return identity
+        context = {"connection": connection(rec), "operation": operation} if orchestration else None
         checked = False
         def recheck():
             nonlocal checked
             if checked and refresh_record is not None:
                 latest = refresh_record()
-                if orchestration.connection_context(latest, "db") != context["connection"]:
+                if connection(latest) != context["connection"]:
                     return {"decision": "deny", "code": "CONNECTION_CHANGED", "message": "数据库连接已变化，请重新提交并审核。"}
                 # A changed local read-only flag can tighten access independently of policy.json.
                 guard_sql(latest, sql, write_ok=requested_write, unsafe=requested_unsafe)
             checked = True
             return mod.gate_db(rec["name"], sql, rec.get("engine") or "mysql",
-                rec.get("database") if rec.get("engine") != "sqlite" else None,
+                rec.get("database") if session_id or rec.get("engine") != "sqlite" else None,
                 requested_write=requested_write, requested_unsafe=requested_unsafe,
-                requester="ai", **({"context": context} if context is not None else {}))
+                requester=requester, **({"context": context} if context is not None else {}))
         gate = recheck()
         if gate.get("decision") == "ask" and orchestration:
             # Existing DML/DDL flags and read-only guard remain hard requirements.
@@ -3352,6 +3360,7 @@ def console_db_policy_put(body):
 def build_console_handlers():
     """给 bindkit_console.run_console 的 handlers（CONTRACT §7.1.1 冻结形状）。"""
     return {
+        "terminal_cli": os.path.abspath(__file__),
         "resource": "databases",
         "list": console_db_list,
         "get": console_db_get,
@@ -3456,39 +3465,22 @@ def start_console_mode(argv):
 
 
 
-def cmd_exec(args):
-    cfg = current_config(args)
-    rec = require_usable(get_entry(cfg, args.name))
-    sql = args.sql
+def authorize_exec(rec, sql, write_ok, unsafe, refresh_record, session_id=None, requester="ai"):
     if not sql or not sql.strip():
-        die("USAGE", "请给出要执行的 SQL", 'dbbind exec %s "select 1"' % args.name)
-    # 客户端元命令先挡（契约 §4.2.1b）：它不是 SQL，走引擎级防线和关键字守卫都看不见
-    check_client_metacommands(sql, rec["engine"])
-    write_ok = bool(args.write or args.unsafe)
-    # bindconsole 策略闸门（先策略、后原只读守卫；策略上限优先于 --write/--unsafe）
-    policy_rec = dict(rec, database=args.database or rec.get("database"))
-    def refresh_record():
-        latest = require_usable(get_entry(current_config(args), args.name))
-        return dict(latest, database=args.database or latest.get("database"))
-    gate = _policy_gate_db(policy_rec, sql, write_ok, bool(args.unsafe), refresh_record=refresh_record)
-    gate_warnings = list(gate.get("warnings") or []) if gate else []
+        die("USAGE", "请给出要执行的 SQL", 'dbbind exec %s "select 1"' % rec["name"])
+    gate = _policy_gate_db(rec, sql, write_ok, unsafe, refresh_record=refresh_record,
+                           session_id=session_id, requester=requester)
     if gate and gate.get("decision") in ("deny", "ask"):
         raise _raise_gate(gate)
-    warnings = gate_warnings + guard_sql(rec, sql, write_ok=write_ok,
-                                         unsafe=bool(args.unsafe))
-    out_path = getattr(args, "out", None)
-    limit = resolve_limit(cfg, args, out_path)
-    res = execute_sql(rec, sql, mode="auto", timeout=args.timeout,
-                      allow_write=write_ok, limit=limit, database=args.database)
-    warnings.extend(res["warnings"])
-    if res["truncated"] and out_path:
-        warnings.append("落盘内容被 --limit %d 截断；要全量导出请去掉 --limit（落盘默认不限）"
-                        % limit)
-    envelope = {
+    return list((gate or {}).get("warnings") or []) + guard_sql(rec, sql, write_ok=write_ok, unsafe=unsafe)
+
+
+def exec_envelope(rec, sql, limit, res, warnings):
+    return {
         "ok": True,
         "alias": rec["name"],
         "engine": rec["engine"],
-        "database": args.database or rec.get("database"),
+        "database": rec.get("database"),
         "sql": redact(sql),
         "columns": res["columns"],
         "rows": res["rows"],
@@ -3500,23 +3492,109 @@ def cmd_exec(args):
         "affected_rows": res["affected_rows"],
         "duration_ms": res["duration_ms"],
         "exit_code": 0,
-        "warnings": warnings,
+        "warnings": warnings + res["warnings"],
     }
+
+
+def _sessions():
+    lib = bindconsole_lib()
+    if os.path.isdir(lib) and lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import bindkit_sessions
+    except ImportError:
+        if any(os.environ.get(k) for k in ("BINDKIT_AGENT_ID", "CODEX_THREAD_ID")):
+            die("UNSUPPORTED", "当前安装缺少连续会话组件，请更新 BindKit。")
+        return None
+    return bindkit_sessions
+
+
+def open_terminal(alias, mode, options, emit):
+    from bindkit_db_terminal import DatabaseTerminal
+    return DatabaseTerminal(sys.modules[__name__], alias, mode, options, emit)
+
+
+def _session_error(exc):
+    details = exc.details
+    error = DbbindError(exc.code, exc.message, details.get("hint"), details.get("exit_code"), details)
+    error.gate_error = bool(details.get("request_id") or exc.code == "AUTHZ_DENIED")
+    return error
+
+
+def cmd_close_session(args):
+    sessions = _sessions()
+    if not sessions:
+        die("UNSUPPORTED", "当前安装缺少连续会话组件，请更新 BindKit。")
+    try:
+        count = sessions.close_agent("db", args.name)
+    except sessions.SessionError as exc:
+        raise _session_error(exc) from None
+    if JSON_MODE:
+        emit_json({"ok": True, "alias": args.name, "closed": count})
+    else:
+        ok("已关闭 %d 个数据库会话" % count)
+    return 0
+
+
+def cmd_exec(args):
+    cfg = current_config(args)
+    rec = require_usable(get_entry(cfg, args.name))
+    out_path = getattr(args, "out", None)
+    limit = resolve_limit(cfg, args, out_path)
+    sql = args.sql
+    sessions = _sessions()
+    if sessions and sessions.agent_id():
+        from bindkit_db_terminal import connection_proof
+        import secrets
+        options = {"database": args.database, "config": next((x["path"] for x in cfg["files"]
+                    if x["kind"] == "extra"), None), "project": find_project_config()}
+        challenge = secrets.token_hex(16)
+        context = dict(rec, database=args.database or rec.get("database"))
+        payload = {"sql": sql, "write": bool(args.write), "unsafe": bool(args.unsafe),
+                   "limit": limit, "timeout": args.timeout, "challenge": challenge,
+                   "connection_proof": connection_proof(context, challenge)}
+        try:
+            if out_path:
+                # The CLI owns file export. An unlimited result can exceed one IPC frame.
+                with tempfile.TemporaryDirectory(prefix="dbbind-output-") as folder:
+                    path = os.path.join(folder, "result.json")
+                    result = sessions.agent_request("db", __file__, args.name, "query",
+                                                    dict(payload, result_file=path, file_only=not JSON_MODE), options)
+                    with open(path, encoding="utf-8") as f:
+                        envelope = json.load(f)
+                    envelope["session_id"] = result["session_id"]
+            else:
+                envelope = sessions.agent_request("db", __file__, args.name, "query", payload, options)
+        except sessions.SessionError as exc:
+            raise _session_error(exc) from None
+    else:
+        policy_rec = dict(rec, database=args.database or rec.get("database"))
+        def refresh_record():
+            latest = require_usable(get_entry(current_config(args), args.name))
+            return dict(latest, database=args.database or latest.get("database"))
+        write_ok = bool(args.write or args.unsafe)
+        warnings = authorize_exec(policy_rec, sql, write_ok, bool(args.unsafe), refresh_record)
+        res = execute_sql(rec, sql, mode="auto", timeout=args.timeout,
+                          allow_write=write_ok, limit=limit, database=args.database)
+        envelope = exec_envelope(policy_rec, sql, limit, res, warnings)
+    warnings = envelope["warnings"]
     if out_path:
+        if envelope["truncated"]:
+            warnings.append("落盘内容被 --limit %d 截断；要全量导出请去掉 --limit（落盘默认不限）" % limit)
         fmt = args.format or "json"
-        target = write_out(out_path, format_data(rec, res["columns"], res["rows"], fmt))
+        target = write_out(out_path, format_data(rec, envelope["columns"], envelope["rows"], fmt))
         envelope["out_path"] = target
         envelope["format"] = fmt
     if JSON_MODE:
         emit_json(envelope)
         return 0
     if out_path:
-        ok("已输出 %d 行到 %s（%s）" % (res["returned"], envelope["out_path"],
+        ok("已输出 %d 行到 %s（%s）" % (envelope["returned"], envelope["out_path"],
                                        envelope["format"]))
         for w in warnings:
             warn(w)
         return 0
-    sys.stdout.write(format_data(rec, res["columns"], res["rows"], args.format or "table"))
+    sys.stdout.write(format_data(rec, envelope["columns"], envelope["rows"], args.format or "table"))
     for w in warnings:
         warn(w)
     return 0
@@ -4083,6 +4161,12 @@ def build_parser():
     ex.add_argument("alias")
     ex.add_argument("sql")
     ex.set_defaults(func=cmd_exec)
+
+    session = sub.add_parser("session", parents=[common], help="管理当前 agent 的连续数据库会话")
+    sessions = session.add_subparsers(dest="session_cmd", required=True)
+    close = sessions.add_parser("close", parents=[common], help="关闭该别名的会话并释放连接")
+    close.add_argument("name")
+    close.set_defaults(func=cmd_close_session)
 
     e = sub.add_parser("export", parents=[common], help="导出查询结果到文件")
     e.add_argument("--out", required=True, help="输出文件")

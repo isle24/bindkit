@@ -18,6 +18,9 @@
     this.status = info.status || 0;
     this.code = info.code || '';
     this.hint = info.hint || '';
+    this.request_id = info.request_id || '';
+    this.exit_code = info.exit_code;
+    this.expires_at = info.expires_at;
     this.retryAfter = info.retry_after_s || 0;
     this.message = info.message || defaultMessage(this.status);
     this.stack = (new Error(this.message)).stack;
@@ -116,7 +119,7 @@
   /**
    * 请求 API。
    * @param {string} path  例如 '/api/servers'
-   * @param {{method?:string, body?:any, query?:object, redirect401?:boolean}} [options]
+   * @param {{method?:string, body?:any, query?:object, redirect401?:boolean, signal?:AbortSignal}} [options]
    * @returns {Promise<any>} 解包后的 data
    */
   function apiFetch(path, options) {
@@ -140,6 +143,7 @@
         method: method,
         headers: headers,
         body: body,
+        signal: options.signal,
         credentials: 'same-origin',
         cache: 'no-store'
       }).then(function (res) {
@@ -158,11 +162,15 @@
               code: err.code || ('HTTP_' + res.status),
               message: err.message || defaultMessage(res.status),
               hint: err.hint || '',
+              request_id: err.request_id,
+              exit_code: err.exit_code,
+              expires_at: err.expires_at,
               retry_after_s: err.retry_after_s || 0
             });
 
-            // 403：可能是 CSRF nonce 轮换，刷新后重试一次。
-            if (res.status === 403 && method !== 'GET' && !isRetry) {
+            // These checks run before dispatch. Policy denials and pending approvals must reach the caller once.
+            if (res.status === 403 && (err.code === 'CSRF_MISSING' || err.code === 'CSRF_INVALID') &&
+                method !== 'GET' && !isRetry) {
               return rawStatus().then(function () { return attempt(true); });
             }
 
@@ -182,6 +190,7 @@
           return payload;
         });
       }, function (networkErr) {
+        if (networkErr.name === 'AbortError') throw networkErr;
         throw new APIError({
           status: 0,
           code: 'NETWORK_ERROR',

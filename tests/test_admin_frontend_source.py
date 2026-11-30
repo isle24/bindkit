@@ -49,6 +49,214 @@ const change=async(n,value)=>{n.value=value;await n.events.change({preventDefaul
 
 @unittest.skipUnless(shutil.which('node'), 'Node is required for frontend checks')
 class AdminFrontendTests(unittest.TestCase):
+    def test_human_terminal_and_batch_approvals_show_the_complete_scope(self):
+        script = FRONTEND_HARNESS + r'''
+N.prototype.querySelectorAll = () => [];
+N.prototype.classList = {toggle(){}};
+const commands = ['printf "%s" "<literal>"', 'printf start\nprintf end', 'printf ' + 'x'.repeat(700)];
+const bindings = {version:2,managed:true,target_user:'root',target_uid:0,session:'session-fixture',
+  connection:{host:'fixture.invalid',user:'operator',port:2222,revision:5}};
+const items = [
+  {id:'batch', action:'sudo_batch', target:JSON.stringify({...bindings,commands})},
+  {id:'shell', action:'terminal_open', target:JSON.stringify({...bindings,target_user:'operator',target_uid:null})},
+  {id:'broken', action:'sudo_batch', target:'invalid target'},
+  {id:'detached', action:'sudo_batch', target:JSON.stringify({...bindings,session:undefined,commands:['pwd']})},
+  {id:'ordinary', action:'sudo', target:'original command'}
+].map(item=>({...item,alias:'demo',tool:'ssh',status:'pending'}));
+(async () => {
+  handler = () => ({approvals:items});
+  BC.pages.approvals(make('view'),{epoch:1}); await flush();
+  assert.deepEqual(nodes.filter(n=>n.tag==='pre').map(n=>n.textContent),[...commands,'pwd','original command']);
+  assert(!find('approve-once-broken') && find('reject-broken'));
+  assert(find('approve-once-ordinary') && find('approve-ttl-ordinary'));
+  assert(nodes.some(n=>n.textContent.includes('root') && n.textContent.includes('UID 0')));
+  assert(nodes.some(n=>n.textContent.includes('operator@fixture.invalid:2222')));
+  assert(nodes.some(n=>n.textContent.includes('sudo -i') && n.textContent.includes('会话关闭')));
+  assert(nodes.some(n=>n.textContent.includes('session-fixture')));
+  for (const id of ['batch','shell','detached']) {
+    assert(find('approve-once-'+id));
+    assert(!find('approve-ttl-'+id) && !find('approve-consumes-'+id));
+  }
+})().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>cleanups.forEach(fn=>fn()));
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_terminal_stream_replay_ownership_paste_and_unknown_delivery(self):
+        script = FRONTEND_HARNESS + r'''
+Object.defineProperty(N.prototype, 'classList', {get: () => ({add(){}, toggle(){}})});
+UI.errorBanner = error => make('error', {text: error.message});
+let onVisible;
+document.hidden = false;
+document.addEventListener = (name, fn) => {if (name === 'visibilitychange') onVisible = fn;};
+document.removeEventListener = () => {};
+global.location = {hash: '#/terminals?session=fixture'};
+window.matchMedia = () => ({matches: true});
+global.ResizeObserver = class {observe() {} disconnect() {}};
+const timers = new Map(); let sequence = 0;
+global.setTimeout = (fn, milliseconds) => {
+  const id = ++sequence;
+  if (!milliseconds) queueMicrotask(fn); else timers.set(id, fn);
+  return id;
+};
+global.clearTimeout = id => timers.delete(id);
+window.FitAddon = {FitAddon: class {proposeDimensions() {return {cols: 100, rows: 30};}}};
+let tty;
+window.Terminal = class {
+  constructor(options) {
+    tty = this; this.options = options; this.cols = options.cols; this.rows = options.rows;
+    this.rendered = []; this.textarea = make('textarea'); this.parser = {registerOscHandler() {}};
+  }
+  open() {} loadAddon() {} focus() {} dispose() {this.disposed = true;}
+  resize(cols,rows) {this.cols = cols; this.rows = rows;}
+  onData(fn) {this.send = fn;}
+  onBinary(fn) {this.binary = fn;}
+  write(bytes, done) {
+    this.rendered.push(Buffer.from(bytes));
+    if (this.send) this.send('automatic reply during history replay');
+    done();
+  }
+};
+eval(fs.readFileSync('bindconsole/web/terminals.js', 'utf8'));
+const transcript = Buffer.from('历史输出');
+const inputRequests = () => requests.filter(r => r.url.endsWith('/input'));
+let receiveInput = () => ({});
+async function mount(mode, writable) {
+  nodes = []; requests = []; cleanups = [];
+  const session = {id: 'fixture', alias: 'demo', mode, writable, state: 'open',
+    created_at: 1800000000, cols: 80, rows: 24};
+  handler = (method, url) => {
+    if (url === '/api/servers') return {servers:[{name:'demo',usable:true}]};
+    if (url === '/api/terminals') return {sessions:[session]};
+    return url.endsWith('/input') ? receiveInput() : {};
+  };
+  net.fetch = async (url, options) => {
+    const offset = options.query.offset, end = offset ? transcript.length : 2;
+    return {data:transcript.subarray(offset,end).toString('base64'),offset:end,
+      more:end < transcript.length,state:'open',cols:80,rows:24};
+  };
+  await BC.pages.terminals(make('view'), {epoch:1}); await flush();
+  assert.deepEqual(Buffer.concat(tty.rendered), transcript);
+}
+(async () => {
+  for (const mode of ['agent','web']) {
+    await mount(mode,false);
+    assert.equal(tty.options.disableStdin,true);
+    assert.equal(tty.options.convertEol,mode === 'agent','pipe output uses LF; a remote PTY supplies its own CR');
+    if (tty.send) tty.send('attempted input');
+    assert.equal(requests.filter(r => r.method === 'post').length,0);
+    cleanups.forEach(fn=>fn());
+  }
+  await mount('web',true);
+  assert.equal(tty.options.disableStdin,false);
+  assert.equal(inputRequests().length,0,'replayed cursor queries cannot create fresh input');
+  assert(requests.some(r=>r.url.endsWith('/resize')));
+  let release;
+  receiveInput = () => inputRequests().length === 1 ? new Promise(resolve=>{release=resolve;}) : {};
+  const pasted = '中ab'.repeat(15000);
+  tty.send(pasted); tty.send('\x03'); await flush();
+  assert.equal(inputRequests().length,1);
+  release(); await new Promise(resolve=>setImmediate(resolve));
+  const parts = inputRequests().map(r=>Buffer.from(r.body.data,'base64'));
+  assert(parts.every(part=>part.length<=16384));
+  assert.equal(Buffer.concat(parts).toString(),pasted+'\x03');
+  requests = []; receiveInput = () => {throw {status:0, message:'fixture network failure'};};
+  tty.send(pasted); tty.send('queued'); await flush();
+  assert.equal(inputRequests().length,1); assert.equal(tty.options.disableStdin,true);
+  const resume = nodes.find(n=>n.tag==='button' && n.textContent==='恢复输入');
+  await click(resume); receiveInput=()=>({}); tty.send('new'); await flush();
+  assert.equal(inputRequests().length,2);
+  assert.equal(Buffer.from(inputRequests().at(-1).body.data,'base64').toString(),'new');
+  cleanups.forEach(fn=>fn()); tty.send('after detach');
+  assert(tty.disposed); assert.equal(inputRequests().length,2); assert.equal(timers.size,0);
+
+  await mount('agent',false);
+  document.hidden = true;
+  const tick = [...timers.values()][0]; timers.clear(); await tick();
+  handler = () => ({sessions:[{id:'fixture',alias:'demo',mode:'agent',writable:false,
+    state:'closed',created_at:1800000000,cols:80,rows:24}]});
+  await refresh();
+  net.fetch = async () => ({data:Buffer.from('last line').toString('base64'),offset:21,
+    more:false,state:'closed',cols:80,rows:24});
+  document.hidden = false; onVisible(); await flush();
+  assert(Buffer.concat(tty.rendered).toString().endsWith('last line'),
+    'the final bytes must arrive when a backgrounded session closed');
+  cleanups.forEach(fn=>fn());
+})().catch(error => {console.error(error); process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_clear_independent_sudo_password_returns_to_connection_credential(self):
+        script = FRONTEND_HARNESS + r'''
+(async () => {
+  const server = {name: 'demo', host: 'fixture.invalid', user: 'operator', port: 22, usable: true,
+    auth_type: 'password', has_login_credential: true, has_sudo_credential: true, sudo_auth: 'keyring',
+    keychain: {available: true}};
+  handler = (method, path) => path === '/api/servers' ? {servers: [server]} : server;
+  BC.pages.servers(make('view'), {epoch: 1}); await flush(); await click(find('edit-demo'));
+  find('f-clear-sudo-password').checked = true;
+  await modals.at(-1).onSubmit({close() {}});
+  const change = requests.find(request => request.method === 'put').body;
+  assert.equal(change.clear_sudo_password, true); assert.equal(change.sudo_auth, 'none');
+  assert(!('sudo_password' in change) && !('login_password' in change));
+})().catch(error => {console.error(error); process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_terminal_approval_is_returned_without_repeating_the_request(self):
+        script = r'''
+const assert = require('assert');
+const fs = require('fs');
+global.document = {cookie: ''};
+global.window = {};
+eval(fs.readFileSync('bindconsole/web/api.js', 'utf8'));
+const calls = [];
+global.fetch = async (url, options) => {
+  calls.push([url, options.method]);
+  return {ok: false, status: 403, headers: {get: () => 'application/json'},
+    json: async () => ({ok: false, error: {code: 'APPROVAL_REQUIRED', message: '审批中',
+      request_id: 'fixture-request', hint: '请前往审批中心'}})};
+};
+(async () => {
+  await assert.rejects(window.BC.net.post('/api/terminals/web1/query', {sql: 'SELECT 1'}),
+    error => error.code === 'APPROVAL_REQUIRED' && error.request_id === 'fixture-request');
+  assert.deepStrictEqual(calls, [['/api/terminals/web1/query', 'POST']]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_terminal_actions_only_open_usable_aliases_on_explicit_click(self):
+        script = FRONTEND_HARNESS + r'''
+(async () => {
+  const opened = [];
+  BC.terminals = {openFromRow: (alias) => opened.push(alias)};
+  for (const [tool, resource] of [['ssh', 'servers'], ['db', 'databases']]) {
+    nodes = [];
+    BC.app.state.tool = tool;
+    BC.app.state.resource = resource;
+    handler = () => ({[resource]: [
+      {name: 'demo', alias: 'demo', usable: true},
+      {name: 'pending', alias: 'pending', usable: false}
+    ]});
+    BC.pages[resource](make('view'), {epoch: 1});
+    await flush();
+    const ready = find('terminal-demo');
+    assert(ready && !ready.disabled, 'a usable alias must offer a terminal');
+    const pending = find('terminal-pending');
+    assert(!pending || pending.disabled, 'pending aliases cannot open terminals');
+    const count = opened.length;
+    await click(ready);
+    assert.deepStrictEqual(opened.slice(count), ['demo']);
+  }
+  assert(!requests.some(request => request.method === 'post'));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_password_form_selects_native_password_authentication(self):
         script = FRONTEND_HARNESS + r'''
 (async()=>{

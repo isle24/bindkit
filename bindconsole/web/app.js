@@ -28,7 +28,7 @@
     }
   };
 
-  var ROUTES = ['setup', 'login', 'servers', 'databases', 'approvals', 'audit', 'ai'];
+  var ROUTES = ['setup', 'login', 'servers', 'databases', 'terminals', 'approvals', 'audit', 'ai'];
 
   var state = {
     tool: null,
@@ -314,12 +314,14 @@
     var navItems = state.tool === 'ssh'
       ? [
           { route: 'servers', label: '服务器' },
+          { route: 'terminals', label: 'SSH 终端' },
           { route: 'approvals', label: '审批中心' },
           { route: 'audit', label: '审计' },
           { route: 'ai', label: 'AI 审批' }
         ]
       : [
           { route: 'databases', label: '数据库' },
+          { route: 'terminals', label: 'SQL 终端' },
           { route: 'approvals', label: '审批中心' },
           { route: 'audit', label: '审计' },
           { route: 'ai', label: 'AI 审批' }
@@ -366,7 +368,7 @@
   }
 
   function handleUnauthorized() {
-    if (!state.booted || !state.authed) return;
+    if (!state.booted || currentRoute() === 'login' || currentRoute() === 'setup') return;
     state.authed = false;
     state.pendingCount = 0;
     net.csrf = '';

@@ -197,6 +197,10 @@ def _loads_tolerant(text):
 # 审计（CONTRACT §6）
 # ---------------------------------------------------------------------------
 
+# A shell credential may contain quoted or escaped delimiters. Keep following shell operators visible.
+_SECRET_WORD = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\.|[^\s;&|<>()\\'"])+"""
+_SECRET_FIELD = re.compile(r"(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|"
+                           r"passphrase|private[_-]?key|credential[_-]?ref)$", re.I)
 # (正则, 保留前 N 个分组, 替换文案) —— 密码/私钥/口令一律抹掉
 _REDACT_RULES = [
     # PostgreSQL PASSWORD '...'；同时处理 SQL 的双单引号转义。
@@ -205,11 +209,11 @@ _REDACT_RULES = [
     (re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+(?=@)"), 1),
     # 键值形式：password=xxx / "token": "xxx"
     (re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|passphrase)"
-                r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"), 2),
+                r"(\s*[:=]\s*)" + _SECRET_WORD), 2),
     # SQL：IDENTIFIED BY '...'
     (re.compile(r"(?i)(identified\s+by\s+)(\"[^\"]*\"|'[^']*'|\S+)"), 1),
     # 命令行：--password xxx / --password=xxx
-    (re.compile(r"(?i)(--password[=\s]+)(\S+)"), 1),
+    (re.compile(r"(?i)(--password[=\s]+)" + _SECRET_WORD), 1),
     # 私钥块
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?"
                 r"(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), 0),
@@ -237,6 +241,40 @@ def _truncate(text, limit=TARGET_TRUNCATE):
     return s
 
 
+_SESSION_APPROVALS = ("sudo_batch", "terminal_open")
+
+
+def _review_target(action, target):
+    if action not in _SESSION_APPROVALS:
+        return _truncate(redact(target))
+    invalid = "审批目标不完整，请重新提交原操作以生成可核对的审批。"
+    try:
+        data = json.loads(target)
+    except (TypeError, ValueError):
+        raise ValueError(invalid) from None
+    if (not isinstance(data, dict) or data.get("version") != 2 or not isinstance(data.get("connection"), dict)
+            or not all(isinstance(data["connection"].get(k), str) and data["connection"][k] for k in ("host", "user"))
+            or not isinstance(data.get("target_user"), str) or not data["target_user"]
+            or (("session" in data or action == "terminal_open") and not (isinstance(data.get("session"), str) and data["session"]))):
+        raise ValueError(invalid)
+    if action == "sudo_batch":
+        commands = data.get("commands")
+        if not isinstance(commands, list) or not commands or not all(isinstance(c, str) and c.strip() for c in commands):
+            raise ValueError(invalid)
+
+    def masked(value):
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, list):
+            return [masked(item) for item in value]
+        if isinstance(value, dict):
+            return {key: "***" if _SECRET_FIELD.search(key) else masked(item) for key, item in value.items()}
+        return value
+
+    # Applying text patterns to JSON syntax can erase later commands and identity fields.
+    return json.dumps(masked(data), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def audit(tool, actor, alias, action, decision, request_id=None, target=None,
           source="127.0.0.1", note=None):
     """追加一条 JSONL 审计。**绝不抛异常**（写失败只 stderr 警告）。"""
@@ -250,7 +288,7 @@ def audit(tool, actor, alias, action, decision, request_id=None, target=None,
             "action": action,
             "decision": decision,
             "request_id": request_id,
-            "target": _truncate(redact(target)),
+            "target": _review_target(action, target),
             "source": source,
             "note": _truncate(redact(note)) if note is not None else None,
         }
@@ -800,7 +838,7 @@ def _iter_table_refs(sql_clean):
     i = 0
     depth = 0
     from_depths = set()          # 当前哪些括号深度处于 FROM 子句
-    pending = False              # 下一个标识符是否是表引用
+    pending = None               # 引入这条表引用的子句
     while i < n:
         ch = sql_clean[i]
         if ch.isspace():
@@ -822,7 +860,7 @@ def _iter_table_refs(sql_clean):
             continue
         if ch == ",":
             if depth in from_depths:
-                pending = True       # FROM 子句里的逗号 = 下一个表引用
+                pending = "FROM"     # FROM 子句里的逗号 = 下一个表引用
             i += 1
             continue
         if ch in ("`", '"', "[") or ch.isalpha() or ch == "_":
@@ -840,7 +878,7 @@ def _iter_table_refs(sql_clean):
                     k = j
                     while k < n and sql_clean[k].isspace():
                         k += 1
-                    if k < n and sql_clean[k] == "(":
+                    if k < n and sql_clean[k] == "(" and pending in ("FROM", "JOIN", "STRAIGHT_JOIN"):
                         # 函数调用（FROM generate_series(...) 等），不是表
                         pending = False
                         i = j
@@ -857,9 +895,9 @@ def _iter_table_refs(sql_clean):
             up = word.upper()
             if up == "FROM":
                 from_depths.add(depth)
-                pending = True
+                pending = up
             elif up in ("JOIN", "STRAIGHT_JOIN", "UPDATE", "INTO", "TABLE"):
-                pending = True
+                pending = up
             elif up in _CLAUSE_STOP:
                 from_depths.discard(depth)
                 pending = False
@@ -1174,10 +1212,12 @@ def get_approval(tool, approval_id):
     return _refresh_expired_quietly(tool, ap)
 
 
-def _find_approved_for(tool, fp, now):
+def _find_approved_for(tool, fp, now, display=None):
     """找到可消费的批准单（同 fingerprint / approved / 未过期 / consumes_left>0）。"""
     for ap in iter_approvals(tool):
         if ap.get("fingerprint") != fp:
+            continue
+        if display is not None and ap.get("target") != display:
             continue
         if ap.get("status") != "approved":
             continue
@@ -1218,7 +1258,8 @@ def _create_approval(tool, alias, action, target, fp, ttl_s, requester, note=Non
         "tool": tool,
         "alias": alias,
         "action": action,
-        "target": _truncate(redact(target)),
+        # Human reviewers must see every step of the size-bounded immutable batch.
+        "target": _review_target(action, target),
         "fingerprint": fp,
         "requester": requester if requester in ("ai", "web") else "ai",
         "created_at": _iso(now),
@@ -1229,6 +1270,8 @@ def _create_approval(tool, alias, action, target, fp, ttl_s, requester, note=Non
         "consumes_left": 1,
         "note": _truncate(redact(note)) if note else None,
     }
+    if action in _SESSION_APPROVALS:
+        ap["review_digest"] = hashlib.sha256(ap["target"].encode()).hexdigest()
     _save_approval(tool, ap)
     return ap
 
@@ -1267,6 +1310,13 @@ def approve(tool, approval_id, consumes=1, ttl_s=600, note=None, decided_by="web
         ap = get_approval(tool, approval_id)
         if not ap:
             raise ValueError("审批单不存在：%s" % approval_id)
+        if ap.get("action") in _SESSION_APPROVALS:
+            if decided_by == "ai":
+                raise ValueError("此请求需要人工审批")
+            display = _review_target(ap["action"], ap.get("target"))
+            if ap.get("review_digest") != hashlib.sha256(display.encode()).hexdigest():
+                raise ValueError("审批目标已变化，请重新提交原操作以生成可核对的审批。")
+            consumes = 1
         _validate_decision_context(tool, ap, expected_fingerprint, expected_policy_revision)
         if ap.get("status") != "pending":
             raise ValueError("审批单状态不是 pending（当前 %s），不能批准"
@@ -1338,6 +1388,7 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, hint_p
     """审批流公共部分：命中已批准单→消费放行；否则复用/新建 pending 并返回 ask。"""
     now = _now()
     fp = fingerprint(tool, alias, action, target)
+    display = _review_target(action, target) if action in _SESSION_APPROVALS else None
     try:
         with _ApprovalLock(tool):
             if reserve:
@@ -1347,7 +1398,7 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, hint_p
                                 "request_id": active["id"], "expires_at": active["expires_at"],
                                 "message": "相同请求正在执行，请等待执行结果", "busy": True,
                                 "hint": "不要重复提交；当前请求已有执行占用"}
-            approved = _find_approved_for(tool, fp, now)
+            approved = _find_approved_for(tool, fp, now, display)
             if approved:
                 if reserve:
                     ap = approved
@@ -1366,9 +1417,14 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, hint_p
                     result["approval_lease"] = ap["execution_lease"]["id"]
                 return result
             pending = _find_pending_for(tool, fp, now)
-            if pending:
-                ap = pending
-            else:
+            if pending and display is not None and (pending.get("target") != display or
+                    pending.get("review_digest") != hashlib.sha256(display.encode()).hexdigest()):
+                # An already-open approval page must not authorize a different display under the same ID.
+                pending.update(status="expired", expires_at=_iso(now))
+                _save_approval(tool, pending)
+                pending = None
+            ap = pending
+            if ap is None:
                 ap = _create_approval(tool, alias, action, target, fp, ttl_s,
                                       requester)
     except OSError as e:
@@ -1404,7 +1460,9 @@ def gate_ssh(alias, command, requester="ai", context=None):
     """
     try:
         pol = read_policy("ssh")
-        if not pol["exists"]:
+        operation = (context or {}).get("operation")
+        session_action = operation in _SESSION_APPROVALS
+        if not pol["exists"] and not session_action and not (context or {}).get("session_id"):
             return {"decision": "allow"}
         if pol["corrupt"]:
             audit("ssh", requester, alias, "exec", "error", target=command,
@@ -1421,29 +1479,32 @@ def gate_ssh(alias, command, requester="ai", context=None):
             target = json.dumps({"version": 2, "command": command,
                 "connection": context.get("connection"), "target_user": context.get("target_user"),
                 "target_uid": context.get("target_uid"), "managed": bool(context.get("managed")),
+                **({"stdin": context["stdin"]} if "stdin" in context else {}),
+                **({"session": context["session_id"]} if context.get("session_id") else {}),
+                **({"commands": context["commands"]} if operation == "sudo_batch" else {}),
                 "policy_revision": policy_revision("ssh")}, sort_keys=True,
                 separators=(",", ":"), ensure_ascii=False)
             ordinary = context.get("target_uid")
             exempt = context.get("approval_exempt") is True \
                 and isinstance(ordinary, int) and not isinstance(ordinary, bool) and ordinary > 0 \
                 and context.get("target_user") in policy["allowed_users"]
-            if exempt:
+            if exempt and not session_action:
                 audit("ssh", requester, alias, "switch_user", "allow", target=target,
                       note="允许列表内的普通身份")
                 return {"decision": "allow"}
-            if context.get("managed") or context.get("target_uid") == 0:
+            if session_action or context.get("managed") or context.get("target_uid") == 0:
                 sudo, word = True, "target_identity"
         if not sudo:
             audit("ssh", requester, alias, "exec", "allow", target=command,
                   note="非提权命令")
             return {"decision": "allow"}
-        action = "sudo"
+        action = operation if session_action else "sudo"
         if mode == "allow":
-            audit("ssh", requester, alias, action, "allow", target=command,
+            audit("ssh", requester, alias, action, "allow", target=target,
                   note="策略 sudo=allow（检测到提权关键字：%s）" % word)
             return {"decision": "allow"}
         if mode == "deny":
-            audit("ssh", requester, alias, action, "deny", target=command,
+            audit("ssh", requester, alias, action, "deny", target=target,
                   note="策略 sudo=deny（命中 %s）" % word)
             return _deny("SUDO_DENIED",
                         "服务器 %s 的策略禁止提权操作（sudo=deny）" % alias,
@@ -1455,7 +1516,7 @@ def gate_ssh(alias, command, requester="ai", context=None):
             "检测到提权关键字（%s），该操作需要人工审批（服务器 %s）"
             % (word, alias),
             "打开 http://127.0.0.1:8790 审批后重试同一命令",
-            reserve=bool(context and context.get("managed")))
+            reserve=bool(context and (context.get("managed") or context.get("reserve"))))
     except Exception as e:                     # noqa: BLE001 —— 闸门绝不抛异常
         try:
             audit("ssh", requester, alias, "exec", "error", target=command,

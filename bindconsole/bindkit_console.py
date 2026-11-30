@@ -2029,6 +2029,23 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
             self._send_ok(200, data, head=head, cookies=cookies)
             return
 
+        if rest[:1] == ["terminals"]:
+            try:
+                from bindkit_sessions import web_dispatch, SessionError
+            except ImportError:
+                raise ConsoleError("INTEGRATION_MISSING", "请更新本机 BindKit 终端模块。", status=503) from None
+            try:
+                data = web_dispatch(app, session, method, rest[1:], self._body, query)
+            except SessionError as exc:
+                error = {"code": exc.code, "message": exc.message}
+                for key in ("request_id", "hint", "expires_at", "exit_code"):
+                    if key in exc.details:
+                        error[key] = exc.details[key]
+                self._send_json(exc.status, {"ok": False, "error": error}, head=head)
+                return
+            self._send_ok(200, data, head=head)
+            return
+
         if rest and rest[0] in ("ai", "imports"):
             try:
                 from bindkit_admin import dispatch, AdminError

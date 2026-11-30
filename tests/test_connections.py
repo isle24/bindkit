@@ -68,6 +68,40 @@ class ConnectionTests(unittest.TestCase):
         row=self.ssh.state['servers']['example']
         self.assertEqual(row['sudo_auth'],'keyring'); self.assertEqual(self.vault.values[row['sudo_credential_ref']],'synthetic-sudo')
         self.assertFalse(self.ssh.installs); self.assertNotIn('synthetic-sudo',json.dumps(self.ssh.state))
+
+    def test_login_password_rebind_saves_verified_new_target_and_replaces_old_reference(self):
+        from bindkit_password import login_credential_binding, verified_login_ref
+        row = self.ssh.state['servers']['example']
+        row.update(id='fixture', verification_status='verified', login_credential_ref='previous-ref')
+        row['login_credential_binding'] = login_credential_binding(row)
+        self.vault.set('previous-ref', 'fixture-old')
+        result = self.update({'login_password': 'fixture-new', 'host': 'new.invalid'})
+        saved = self.ssh.state['servers']['example']
+        ref = verified_login_ref(saved)
+        self.assertIsNotNone(ref)
+        self.assertEqual(self.vault.get(ref), 'fixture-new')
+        self.assertNotIn('previous-ref', self.vault.values)
+        self.assertTrue(result['credential_status']['has_sudo_login_fallback'])
+        self.assertNotIn('fixture-new', json.dumps(result) + json.dumps(saved))
+
+    def test_failed_rebind_retains_old_login_password_and_proof(self):
+        from bindkit_password import login_credential_binding
+        row = self.ssh.state['servers']['example']
+        row.update(id='fixture', verification_status='verified', login_credential_ref='previous-ref')
+        row['login_credential_binding'] = login_credential_binding(row)
+        self.vault.set('previous-ref', 'fixture-old')
+        before = copy.deepcopy(self.ssh.state)
+        save = self.ssh.save_state
+        def save_then_fail(state):
+            save(state)
+            if state != before:
+                raise OSError('synthetic after replacement')
+        for valid in (False, True):
+            self.ssh.valid = valid
+            with patch.object(self.ssh, 'save_state', side_effect=save_then_fail), self.assertRaises(connections.ConnectionError):
+                self.update({'login_password': 'fixture-new'})
+            self.assertEqual(self.ssh.state, before)
+            self.assertEqual(self.vault.values, {'previous-ref': 'fixture-old'})
     def test_unavailable_keychain_changes_nothing(self):
         self.vault.locked=True; before=copy.deepcopy(self.ssh.state)
         with self.assertRaises(connections.ConnectionError): self.update({'sudo_password':'synthetic-sudo','login_password':'synthetic-login'})

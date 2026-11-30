@@ -647,6 +647,9 @@ def install_pubkey(host, user, port, auth, pubkey, restrict=False):
                    ("restrict %s %s %s" % (parts[0], parts[1], parts[2]))
 
     auth_opts, handle = auth_ssh_opts(auth)
+    if auth["mode"] == AUTH_PASSWORD:
+        # An existing master would bypass proof of the password entered for this rebind.
+        auth_opts += ["-o", "ControlPath=none"]
     cmd = ssh_base(host, user, port) + auth_opts + \
           ["%s@%s" % (user, host), REMOTE_INSTALL]
 
@@ -692,6 +695,7 @@ def test_connection(host, user, port, keyfile, certificate=None, timeout=20):
     """只用密钥认证做一次真实连通性测试。"""
     cmd = ssh_with_key(host, user, port, keyfile, certificate) + \
           ["printf 'SSHBIND_OK\\n'; hostname 2>/dev/null || :; whoami 2>/dev/null || :"]
+    cmd[1:1] = ["-o", "ControlPath=none"]
     rc, out, err = run_ssh(cmd, timeout=timeout)
     if rc == 0 and "SSHBIND_OK" in out:
         lines = [l for l in out.strip().splitlines() if l and l != "SSHBIND_OK"]
@@ -1174,11 +1178,13 @@ def _connection_usable(server):
                 server.get("verification_status") != "pending")
 
 
-def _run_connection(server, command, stdin_data=None, timeout=120):
+def _run_connection(server, command, stdin_data=None, timeout=120, fresh=False):
     if _is_password(server):
         return _extension_module("bindkit_password", required=True).run(
             _self_module(), server, command, stdin_data=stdin_data, timeout=timeout)
     argv = ssh_with_key(server["host"], server["user"], server["port"], server["key"], server.get("certificate")) + [command]
+    if fresh and os.path.basename(argv[0]) == 'ssh':
+        argv[1:1] = ['-T', '-o', 'ControlPath=none', '-o', 'ClearAllForwardings=yes']
     return run_ssh(argv, timeout=timeout, **({"stdin_data": stdin_data} if stdin_data is not None else {}))
 
 
@@ -1640,7 +1646,7 @@ def _policy_gate_ssh(alias, command, context=None):
 def _emit_gate_ssh(args, gate, command):
     """输出闸门拒绝/待审批并返回退出码（CONTRACT §5.1 ssh 结构）。"""
     code = gate.get("code") or "AUTHZ_DENIED"
-    rc = SSH_APPROVAL_RC.get(code, 1)
+    rc = gate.get("exit_code", SSH_APPROVAL_RC.get(code, 1))
     err = {"code": code, "message": gate.get("message") or "授权校验未通过"}
     for key in ("hint", "request_id", "expires_at"):
         if gate.get(key):
@@ -1649,6 +1655,7 @@ def _emit_gate_ssh(args, gate, command):
         print(json.dumps({
             "ok": False, "blocked": True, "alias": args.name, "command": command,
             "error": err, "exit_code": rc, "stdout": "", "stderr": "", "duration_ms": 0,
+            **({"session_id": gate["session_id"]} if gate.get("session_id") else {}),
         }, ensure_ascii=False, indent=2))
         return rc
     sys.stdout.flush()
@@ -1743,6 +1750,7 @@ def _run_self(extra_args, stdin_data=None, timeout=180):
 
 def _console_ssh_item(name, srv, mod):
     key_ok = os.path.exists(srv.get("key") or "")
+    password = _extension_module("bindkit_password")
     installed = bool(srv.get("installed", True))
     eff = mod.effective_ssh_policy(_console_ssh_policy_map(mod), name) if mod else None
     policy_entry = ((_console_ssh_policy_map(mod).get("servers", {}) or {}).get(name) or {}) if mod else {}
@@ -1769,6 +1777,7 @@ def _console_ssh_item(name, srv, mod):
         "has_sudo_credential": bool(srv.get("sudo_credential_ref")),
         "verification_status": srv.get("verification_status", "verified" if not _is_password(srv) and installed else "pending"),
         "has_login_credential": bool(srv.get("login_credential_ref")),
+        "has_sudo_login_fallback": bool(password and password.verified_login_ref(srv)),
         "has_encrypted_login": bool(srv.get("encrypted_login_ref")),
     }
 
@@ -2155,6 +2164,7 @@ def console_ssh_policy_put(body):
 def build_console_handlers():
     return {
         "resource": "servers",
+        "terminal_cli": os.path.abspath(__file__),
         "list": console_ssh_list,
         "get": console_ssh_get,
         "create": console_ssh_create,
@@ -2267,102 +2277,179 @@ def start_console_mode(argv):
 
 
 
+def open_terminal(alias, mode, options, emit):
+    adapter = _extension_module("bindkit_ssh_terminal", required=True)
+    return adapter.SSHTerminal(_self_module(), alias, mode, options, emit)
+
+
+def cmd_session_close(args):
+    sessions = _extension_module("bindkit_sessions", required=True)
+    try:
+        count = sessions.close_agent("ssh", args.name)
+    except sessions.SessionError as exc:
+        return _emit_gate_ssh(args, dict(exc.details or {}, code=exc.code, message=exc.message), "")
+    print(json.dumps({"closed": count}) if args.json else "已关闭 %s 个 SSH 会话" % count)
+    return 0
+
+
 def cmd_exec(args):
-    """Preserve legacy execution, with managed identity and authentication when requested."""
     state = load_state()
     server = state["servers"].get(args.name)
     if not server:
         die("没有名为 %s 的绑定。先执行 sshbind list 看看有哪些" % args.name)
     if not server.get("installed", True) or server.get("verification_status") == "pending":
         die("连接尚未验证启用，请在 Web 控制台补充凭据并点击测试连接。")
-    password_mode = _is_password(server)
-    if not password_mode and not os.path.exists(server.get("key") or ""):
-        die("私钥缺失，无法连接：%s" % server.get("key", ""))
-    if password_mode and not _connection_usable(server):
-        return _emit_gate_ssh(args, {"decision": "deny", "code": "LOGIN_CREDENTIAL_UNAVAILABLE",
+    if not _connection_usable(server):
+        if not _is_password(server):
+            die("私钥缺失，无法连接：%s" % server.get("key", ""))
+        return _emit_gate_ssh(args, {"code": "LOGIN_CREDENTIAL_UNAVAILABLE",
             "message": "登录凭据缺失或尚未验证，请在 Web 控制台更新密码并测试连接。"}, " ".join(args.command))
-    command = " ".join(args.command).strip()
+    batch = args.command if getattr(args, "batch", False) else None
+    command = "\n".join(batch) if batch is not None else " ".join(args.command).strip()
     if not command:
         die("请给出要执行的命令")
     try:
         words = shlex.split(command)
     except ValueError:
         words = args.command
-    misplaced = [token for token in args.command if token in ("--json", "--timeout", "--as-user", "--stdin")]
+    misplaced = [token for token in args.command if token in ("--json", "--timeout", "--as-user", "--stdin", "--batch")]
     misplaced += [token for token in words if token == "--as-user" or token.startswith("--as-user=")]
     if misplaced:
         die("选项必须写在别名之前，例如 sshbind exec --as-user app --json 别名 '命令'")
+    if batch is not None and (not args.as_user or getattr(args, "stdin", False)):
+        return _emit_gate_ssh(args, {"code": "INVALID_REQUEST", "message": "批次需指定 --as-user，并在参数中列出全部命令。"}, command)
     stdin_data = None
     if getattr(args, "stdin", False):
         source = getattr(sys.stdin, "buffer", sys.stdin)
         stdin_data = source.read(8 * 1024 * 1024 + 1)
+        if isinstance(stdin_data, str):
+            stdin_data = stdin_data.encode("utf-8")
         if len(stdin_data) > 8 * 1024 * 1024:
             die("标准输入超过8MiB限制")
+    sessions = _extension_module("bindkit_sessions")
+    if sessions and sessions.agent_id():
+        payload = {"command": command, "timeout": args.timeout, "as_user": getattr(args, "as_user", None)}
+        if batch is not None:
+            payload["batch"] = batch
+        if stdin_data is not None:
+            payload["stdin"] = base64.b64encode(stdin_data).decode("ascii")
+        try:
+            result = sessions.agent_request("ssh", __file__, args.name, "exec", payload)
+        except sessions.SessionError as exc:
+            return _emit_gate_ssh(args, dict(exc.details or {}, code=exc.code, message=exc.message), command)
+    else:
+        result = _execute_ssh(args, server, command, stdin_data, batch)
+        if result.get("decision") in ("ask", "deny"):
+            return _emit_gate_ssh(args, result, command)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        if result["stdout"]: sys.stdout.write(result["stdout"])
+        if result["stderr"]: sys.stderr.write(result["stderr"])
+        if result.get("error"):
+            sys.stderr.write(result["error"]["code"] + ": " + result["error"]["message"] + "\n")
+    rc = result["exit_code"]
+    return rc if 0 <= rc <= 255 else 1
+
+
+def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
+    """Gate and execute once, shared by one-shot CLI and agent command workers."""
     privilege = _extension_module("bindkit_privilege")
     orchestration = _extension_module("bindkit_orchestration")
-    plan = None; context = None; mod = load_policy_module()
-    if getattr(args, "as_user", None) and (privilege is None or orchestration is None):
-        return _emit_gate_ssh(args, {"decision": "deny", "code": "UNSUPPORTED_PRIVILEGE", "message": "受管身份功能不可用，请重新安装 BindKit。"}, command)
-    managed_enabled = bool(getattr(args, "as_user", None) or server.get("sudo_auth") in ("keyring", "nopasswd"))
-    if privilege is not None and managed_enabled:
+    mod = load_policy_module()
+    as_user = getattr(args, "as_user", None)
+    if ((as_user or terminal) and (not privilege or not orchestration)) or (batch is not None and not mod):
+        return {"decision": "deny", "code": "UNSUPPORTED_PRIVILEGE", "message": "受管身份功能不可用，请重新安装 BindKit。"}
+    source_command = command
+    if batch is not None:
+        if (not isinstance(batch, list) or not 1 <= len(batch) <= 128 or not as_user or stdin_data is not None
+                or not all(isinstance(c, str) and c.strip() and "\x00" not in c for c in batch)
+                or sum(len(c.encode()) for c in batch) > 65536):
+            return {"decision": "deny", "code": "INVALID_REQUEST",
+                    "message": "批次需指定目标身份和完整命令，最多 128 条、共 64 KiB，且只接受参数内的命令。"}
+        source_command = "\n".join("eval " + shlex.quote(c) + " || exit $?" for c in batch)
+        command = "\n".join(batch)
+    plan = None
+    context = None
+    managed_enabled = (as_user or terminal or _is_password(server) or server.get("login_credential_binding")
+                       or server.get("sudo_auth") in ("keyring", "nopasswd"))
+    if privilege and managed_enabled:
         try:
             raw = mod.read_policy("ssh") if mod else {}
             effective = mod.effective_ssh_policy(raw.get("data") or {}, args.name) if mod else {}
-            plan = privilege.build_plan(command, server["user"], as_user=getattr(args, "as_user", None), allowed_users=effective.get("allowed_users", []))
+            allowed = [] if batch is not None else effective.get("allowed_users", [])
+            plan = privilege.build_plan(source_command, server["user"], as_user=as_user, allowed_users=allowed)
             if plan.get("unsupported"):
-                return _emit_gate_ssh(args, {"decision": "deny", "code": "UNSUPPORTED_PRIVILEGE", "message": "复杂或交互式提权不受支持；请用 --as-user 指定身份与非交互命令。"}, command)
-            if plan.get("managed"):
+                return {"decision": "deny", "code": "UNSUPPORTED_PRIVILEGE",
+                        "message": "请用 --as-user 指定身份与非交互命令，交互式 sudo -i 请在网页终端执行。"}
+            if plan["managed"]:
                 def resolve_uid(target):
                     identity = target[1:] if target.startswith("#") else target
-                    rc, out, _ = _run_connection(server, "id -u -- " + shlex.quote(identity), timeout=min(20, args.timeout))
+                    rc, out, _ = _run_connection(server, "id -u -- " + shlex.quote(identity), timeout=min(20, args.timeout), fresh=True)
                     return int(out.strip()) if rc == 0 and re.fullmatch(r"[0-9]{1,10}", out.strip()) else None
-                plan = privilege.build_plan(command, server["user"], as_user=getattr(args, "as_user", None), allowed_users=effective.get("allowed_users", []), uid_resolver=resolve_uid)
-                if orchestration is None:
-                    raise ValueError("missing orchestration")
+                plan = privilege.build_plan(source_command, server["user"], as_user=as_user,
+                                            allowed_users=allowed, uid_resolver=resolve_uid)
                 context = dict(plan, connection=orchestration.connection_context(server))
         except Exception:
-            return _emit_gate_ssh(args, {"decision": "deny", "code": "AUTHZ_DENIED", "message": "执行身份校验失败，已拒绝执行。"}, command)
-    if context is None and orchestration is not None and mod is not None and mod.is_sudo_command(command)[0]:
+            return {"decision": "deny", "code": "AUTHZ_DENIED", "message": "执行身份校验失败，已拒绝执行。"}
+    guarded = mod and mod.is_sudo_command(command)[0]
+    if terminal and context is None:
+        terminal.prepare_shell(args.timeout)
+        if not terminal.persistent_shell or guarded:
+            # The approved operation gets a fresh process, never a privileged shell handle.
+            plan = {"isolated": True, "managed": False, "target_user": server["user"], "command": command}
+            context = {"managed": False, "reserve": True, "target_user": server["user"],
+                       "target_uid": terminal.login_uid, "connection": terminal.binding}
+    if context is None and orchestration and guarded:
         context = {"connection": orchestration.connection_context(server), "managed": False,
                    "target_user": None, "target_uid": None, "approval_exempt": False}
-    gate = _policy_gate_ssh(args.name, command, context=context)
-    if gate and gate.get("decision") == "ask" and mod and orchestration:
-        review_context = {"policy_revision": mod.policy_revision("ssh"),
-            "operation": "as_user" if getattr(args, "as_user", None) else "sudo",
+    if context is not None and stdin_data is not None:
+        context["stdin"] = {"bytes": len(stdin_data), "sha256": hashlib.sha256(stdin_data).hexdigest()}
+    if batch is not None:
+        context.update(operation="sudo_batch", commands=list(batch))
+    if terminal and context is not None:
+        context["session_id"] = terminal.sid
+    gate_command = "依次执行以下命令，遇错停止" if batch is not None else command
+    revision = mod.policy_revision("ssh") if mod and context else None
+    gate = _policy_gate_ssh(args.name, gate_command, context=context)
+    if gate and gate.get("decision") == "ask" and mod and orchestration and batch is None:
+        review_context = {"policy_revision": revision, "operation": "as_user" if as_user else "sudo",
             "resource": {"alias": args.name, "host": server["host"], "port": server["port"], "user": server["user"]},
-            "target_user": (plan or {}).get("target_user"), "target_uid": (plan or {}).get("target_uid"),
+            "target_user": (plan or {}).get("target_user"), "target_uid": (context or {}).get("target_uid"),
             "effective_level": "sudo", "hard_allowed": True,
-            "protected": orchestration.protected_operation(command), "command": command}
+            "protected": orchestration.protected_operation(command) or stdin_data is not None, "command": command}
         gate = orchestration.review_gate("ssh", gate, review_context, mod,
-            lambda: _policy_gate_ssh(args.name, command, context=context))
+            lambda: _policy_gate_ssh(args.name, gate_command, context=context))
     if gate and gate.get("decision") in ("deny", "ask"):
-        return _emit_gate_ssh(args, gate, command)
-    started = None; managed_result = None; t0 = time.time()
-    if plan and plan.get("managed"):
-        dispatched = False
+        return gate
+    t0 = time.monotonic()
+    managed_result = None
+    if plan and (plan.get("managed") or plan.get("isolated")):
+        started = False
         try:
             latest = load_state()["servers"].get(args.name)
-            if not latest or orchestration.connection_context(latest) != context["connection"]:
-                started = False
-                managed_result = {"exit_code": 5, "stdout": "", "stderr": "", "started": False, "authenticated": False,
-                    "error": {"code": "CONNECTION_CHANGED", "message": "连接已变化，请重新提交命令以重新审核。"}}
+            if (not latest or not _connection_usable(latest)
+                    or orchestration.connection_context(latest) != context["connection"]
+                    or (revision is not None and mod.policy_revision("ssh") != revision)):
+                return {"decision": "deny", "exit_code": 5, "code": "CONNECTION_CHANGED",
+                        "message": "连接或策略已变化，请重新提交命令以重新审核。"}
+            vault = _extension_module("bindkit_vault", required=True).Vault()
+            kwargs = {"stdin_data": stdin_data, "timeout": args.timeout}
+            if terminal:
+                terminal.record_command(command, plan["target_user"])
+                kwargs["record"] = terminal.record
+            if _is_password(server):
+                password = _extension_module("bindkit_password", required=True)
+                with password.transport(_self_module(), server, vault=vault) as transport:
+                    started = None
+                    managed_result = privilege.execute_plan(_self_module(), server, plan, vault, transport=transport, **kwargs)
             else:
-                vault_module = _extension_module("bindkit_vault", required=True)
-                vault = vault_module.Vault()
-                if password_mode:
-                    password = _extension_module("bindkit_password", required=True)
-                    with password.transport(_self_module(), server, vault=vault) as transport:
-                        dispatched = True
-                        managed_result = privilege.execute_plan(_self_module(), server, plan, vault,
-                            stdin_data=stdin_data, timeout=args.timeout, transport=transport)
-                else:
-                    dispatched = True
-                    managed_result = privilege.execute_plan(_self_module(), server, plan, vault, stdin_data=stdin_data, timeout=args.timeout)
-                started = managed_result.get("started")
+                started = None
+                managed_result = privilege.execute_plan(_self_module(), server, plan, vault, **kwargs)
+            started = managed_result.get("started")
         except Exception as exc:
-            started = None if dispatched else False
-            code = "EXECUTION_STATE_UNKNOWN" if dispatched else "PASSWORD_TRANSPORT_FAILED"
-            if not dispatched and getattr(exc, "code", None) in _PASSWORD_FAILURES:
+            code = "EXECUTION_STATE_UNKNOWN" if started is None else "PASSWORD_TRANSPORT_FAILED"
+            if started is False and getattr(exc, "code", None) in _PASSWORD_FAILURES:
                 code = exc.code
             managed_result = {"exit_code": 255, "stdout": "", "stderr": "", "started": started, "authenticated": False,
                 "error": {"code": code, "message": _PASSWORD_FAILURES.get(code, "无法确认执行状态，请勿自动重试。")}}
@@ -2371,31 +2458,30 @@ def cmd_exec(args):
                 try:
                     mod.finish_approval("ssh", gate["consumed_approval"], gate["approval_lease"], started=started)
                 except Exception:
-                    # Never replay when lease persistence fails after an execution attempt.
-                    if managed_result is None:
-                        managed_result = {"exit_code": 255, "stdout": "", "stderr": "", "started": None, "authenticated": False}
-                    managed_result["error"] = {"code": "APPROVAL_FINALIZATION_FAILED", "message": "执行占用保存失败，请人工检查执行结果，勿自动重试。"}
-                    managed_result["exit_code"] = 255
+                    # A failed settlement leaves the lease reserved for human inspection.
+                    if managed_result is not None:
+                        managed_result["error"] = {"code": "APPROVAL_FINALIZATION_FAILED", "message": "执行占用保存失败，请人工核查，勿自动重试。"}
+                        managed_result["exit_code"] = 255
         rc, out, err = managed_result["exit_code"], managed_result["stdout"], managed_result["stderr"]
+    elif terminal:
+        if not terminal.check_alive():
+            return {"decision": "deny", "code": "CONNECTION_CHANGED", "message": "SSH 会话已失效，请重新打开。"}
+        terminal.record_command(command)
+        rc, out, err = terminal.run_shell(command, stdin_data, args.timeout)
     else:
         try:
             rc, out, err = _run_connection(server, command, stdin_data=stdin_data, timeout=args.timeout)
         except Exception:
             rc, out, err = 255, "", "SSH 连接失败，请检查登录凭据与钥匙串；请勿自动重试。\n"
-    ms = int((time.time() - t0) * 1000)
-    if args.json:
-        envelope = {"alias": args.name, "host": server["host"], "user": server["user"], "command": command,
-                    "exit_code": rc, "stdout": out, "stderr": err, "duration_ms": ms}
-        if managed_result:
-            envelope.update({key: managed_result.get(key) for key in ("started", "authenticated", "error")})
-            envelope["target_user"] = plan["target_user"]
-        print(json.dumps(envelope, ensure_ascii=False, indent=2))
-    else:
-        if out: sys.stdout.write(out)
-        if err: sys.stderr.write(err)
-        if managed_result and managed_result.get("error"):
-            sys.stderr.write(managed_result["error"]["code"] + ": " + managed_result["error"]["message"] + "\n")
-    return rc if 0 <= rc <= 255 else 1
+    envelope = {"alias": args.name, "host": server["host"], "user": server["user"], "command": command,
+                "exit_code": rc, "stdout": out, "stderr": err, "duration_ms": int((time.monotonic() - t0) * 1000)}
+    if managed_result and (plan.get("managed") or managed_result.get("error")):
+        envelope.update({key: managed_result.get(key) for key in ("started", "authenticated", "error")})
+        envelope["target_user"] = plan["target_user"]
+    if terminal:
+        envelope["persistent_shell"] = managed_result is None and terminal.persistent_shell
+        terminal.finish_output(envelope)
+    return envelope
 
 
 def cmd_doctor(args):
@@ -2502,11 +2588,18 @@ def build_parser():
                     help="以 JSON 输出（含 exit_code / stdout / stderr / duration_ms）")
     ex.add_argument("--timeout", type=int, default=120, help="超时秒数（默认 120）")
     ex.add_argument("--as-user", help="通过受管 sudo 以指定身份执行")
+    ex.add_argument("--batch", action="store_true", help="与 --as-user 一起使用，每个命令参数是一个步骤，整批审批一次")
     ex.add_argument("--stdin", action="store_true", help="将标准输入送给远端命令（最多8MiB）")
     ex.add_argument("name", help="服务器别名")
     ex.add_argument("command", nargs=argparse.REMAINDER,
                     help="要执行的命令（选项须写在别名之前）")
     ex.set_defaults(func=cmd_exec)
+
+    session = sub.add_parser("session", help="管理本 agent 的 SSH 会话")
+    close = session.add_subparsers(dest="session_command", required=True).add_parser("close", help="关闭此别名的会话")
+    close.add_argument("--json", action="store_true")
+    close.add_argument("name", help="服务器别名")
+    close.set_defaults(func=cmd_session_close)
 
     s = sub.add_parser("show", help="查看某台服务器的详情")
     s.add_argument("name")

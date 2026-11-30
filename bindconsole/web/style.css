@@ -875,6 +875,15 @@ table.data-table { width: 100%; border-collapse: collapse; }
   color: var(--text-3);
   font-family: var(--mono);
 }
+.approval-scope { margin-top: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); font-size: 13px; }
+.approval-bindings { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; margin: 0; }
+.approval-scope p + .approval-bindings { margin-top: 8px; }
+.approval-bindings + strong { display: block; margin-top: 8px; }
+.approval-bindings dt { color: var(--text-2); }
+.approval-bindings dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.approval-commands { margin: 6px 0 0; padding-left: 2em; }
+.approval-commands li { margin-top: 4px; }
+.approval-commands pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.55 var(--mono); }
 
 .approval-actions {
   display: flex;
@@ -1101,4 +1110,82 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .error-banner { scroll-margin-top: 110px; }
 @media (max-width: 760px) {
   html:has(.modal-overlay), body:has(.modal-overlay) { overflow: hidden; }
+}
+
+/* Session navigation and terminal viewport */
+.terminal-layout {
+  display: grid; grid-template-columns: minmax(200px, 242px) minmax(0, 1fr);
+  align-items: start; gap: 16px;
+}
+.terminal-page-head .page-actions:empty, .terminal-mobile-switch { display: none; }
+.terminal-sidebar, .terminal-detail {
+  min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.terminal-sidebar { overflow: hidden; }
+.terminal-creator { padding: 16px; border-bottom: 1px solid var(--border); }
+.terminal-creator .field { margin: 0 0 10px; }
+.terminal-creator > .btn { width: 100%; }
+.terminal-list { max-height: min(64vh, 680px); overflow: auto; overscroll-behavior: contain; padding: 4px 6px 10px; }
+.terminal-list-heading { margin: 12px 10px 4px; font-size: 12px; font-weight: 600; color: var(--text-2); }
+.terminal-list-empty { padding: 4px 10px 8px; font-size: 12px; color: var(--text-2); }
+.terminal-session {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 8px;
+  padding: 8px 10px; margin: 2px 0; color: var(--text); border-radius: var(--radius-sm);
+}
+.terminal-session:hover { background: var(--panel-2); text-decoration: none; }
+.terminal-session.selected { background: var(--accent-soft); color: var(--accent); }
+.terminal-session-name { font-family: var(--mono); font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-session-meta { grid-column: 1/-1; font-size: 11.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.terminal-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+.terminal-state::before { content: ''; flex: none; height: 6px; width: 6px; background: var(--text-3); border-radius: 50%; }
+.terminal-state.state-open::before { background: var(--green); }
+.terminal-state.state-pending::before { background: var(--amber); }
+.terminal-detail { overflow: hidden; }
+.terminal-detail > .state-block { min-height: 300px; border: 0; border-radius: 0; box-shadow: none; }
+.terminal-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 14px 16px; }
+.terminal-title { font-family: var(--mono); font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.terminal-info, .terminal-tools, .terminal-approval, .terminal-editor-actions, .terminal-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.terminal-info, .terminal-foot, .terminal-approval, .terminal-tools > a { color: var(--text-2); font-size: 12px; }
+.terminal-info { margin-top: 3px; }
+.terminal-detail > [role='status']:not(:empty) { margin: 0 16px 12px; }
+.terminal-creator .error-banner { margin-top: 10px; }
+.terminal-approval { margin-top: 6px; overflow-wrap: anywhere; }
+.terminal-approval-notice { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.terminal-frame {
+  height: clamp(300px, 56vh, 720px); padding: 12px; background: #151922;
+  overflow: auto; overscroll-behavior: contain; color-scheme: dark;
+}
+.terminal-emulator { height: 100%; min-width: 0; }
+.terminal-fixed-grid .xterm { width: max-content; min-width: 100%; }
+.terminal-foot { justify-content: space-between; min-height: 36px; padding: 7px 16px; }
+.terminal-size { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.terminal-editor { border-top: 1px solid var(--border); padding: 12px 16px; }
+.terminal-editor .field { margin: 0 0 8px; }
+.terminal-editor textarea { min-height: 68px; font: 13px/1.5 var(--mono); }
+.terminal-editor-actions { justify-content: flex-end; gap: 8px; }
+.terminal-editor-actions .field-help { flex: 1; margin: 0; }
+.terminal-editor-actions .select { width: auto; }
+@media (max-width: 800px) {
+  .terminal-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .terminal-mobile-switch {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    min-height: 44px; padding: 8px 12px; border: 0; background: var(--panel);
+    color: var(--text-2); font-weight: 600; cursor: pointer;
+  }
+  .terminal-mobile-switch::after {
+    content: ''; width: 8px; height: 8px; margin-right: 3px;
+    border-right: 1.5px solid; border-bottom: 1.5px solid; transform: rotate(45deg);
+  }
+  .terminal-mobile-switch[aria-expanded='true']::after { transform: rotate(225deg); }
+  .terminal-mobile-switch[aria-expanded='false'] + #terminal-connections { display: none; }
+  .terminal-creator { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px; }
+  .terminal-creator .field { flex: 1; margin: 0; }
+  .terminal-creator > .btn { width: auto; }
+  .terminal-creator > [role='status']:empty { display: none; }
+  .terminal-creator > [role='status']:not(:empty) { width: 100%; }
+  .terminal-list { max-height: 174px; }
+  .terminal-heading, .terminal-editor { padding: 12px; }
+  .terminal-frame { height: clamp(270px, 48vh, 500px); padding: 8px; }
+  .terminal-editor-actions .field-help { flex-basis: 100%; }
+  .terminal-layout .btn, .terminal-layout .select { min-height: 40px; }
 }

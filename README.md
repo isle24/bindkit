@@ -93,7 +93,21 @@ sshbind exec --json demo-server 'uname -a'
 Web 粘贴导入的私钥会保留在 `~/.ssh/sshbind/keys/`，不能作为临时文件清理。
 在服务器的「编辑」中可以更换地址、端口、登录用户、登录密码或私钥，无需删除别名。
 密码连接可更新本机保存的登录密码，验证失败保留原连接。既有密钥连接的密码重绑和私钥替换仍需验证；旧密钥不自动吊销。
-sudo 密码是独立字段，仅存入本机系统钥匙串；空字段保留原值，清除操作需要显式勾选。
+sudo 优先使用单独保存的密码。没有单独配置时，受管执行会在 sudo 提示认证后使用该连接已验证并保存的登录密码。编辑时留空保留原值，勾选清除可移除独立的 sudo 密码。
+
+### 连续终端
+
+打开 SSH 后台的「SSH 终端」或数据库后台的「SQL 终端」，选择一个已启用的别名即可连接。手动 SSH 终端支持方向键、Ctrl+C、窗口缩放和交互式 `sudo -i`。在审批策略为 `ask` 的服务器上，请在审批页批准这次手动终端后回到原页面重新连接。
+
+同一 Codex 聊天里的 `sshbind exec` 和 `dbbind exec` 自动续接该别名的会话。其他 agent 可以为每个会话设置稳定且独立的 `BINDKIT_AGENT_ID`。网页可实时旁观 agent，也可查看已结束的会话。SSH 与数据库的使用条件分别见 [SSH 使用指南](docs/sshbind.md) 和 [数据库指南](docs/dbbind.md)。
+
+```bash
+sshbind exec --json --as-user root --batch demo-server 'id -u' 'uptime'
+sshbind session close demo-server
+dbbind session close demo-mysql
+```
+
+批次里的每个参数是一条完整命令。`ask` 策略下，一次人工决定覆盖按顺序列出的命令。执行遇错即停，已经完成的步骤仍然生效。
 
 服务器页的「导入会话」支持多选文件、整个会话目录、Xshell `.xsh`（含 UTF-16）、ZIP 格式 `.xts` 导出包、FinalShell SSH JSON、OpenSSH config。
 每批最多 1024 个文件/会话、总计 16 MiB，按每十条显示进度和结果。已有别名不会被覆盖。
@@ -148,9 +162,7 @@ Web 策略进一步限制 sudo、最大 SQL 等级、库/表/schema 白名单和
 DB 审批绑定引擎、实际默认库和 SQL；切换库不能复用原批准。
 `export` 与 `exec` 使用相同策略。完整规则见 [安全与策略说明](docs/security-model.md)。
 
-审批通过只代表允许执行，远端 sudo 仍需认证。在服务器编辑页配置「系统钥匙串」和 sudo 密码后，
-受管理的 sudo 执行会在认证提示出现时从本机钥匙串读取密码并代输；已有缓存或 NOPASSWD 时不会发送密码。
-需要 TTY 或多因素认证的服务器会明确报错。可以用显式身份切换：
+审批后还要通过远端 sudo 认证。受管执行按实际提示从系统钥匙串取用凭据；认证已缓存或远端允许 NOPASSWD 时直接执行。需要 TTY 或多因素认证的操作可以在手动 SSH 终端完成。显式身份切换示例：
 
 ```bash
 sshbind exec --json --as-user root demo-server 'id'
@@ -172,7 +184,7 @@ API key 只存系统钥匙串；只发送脱敏的本次命令/SQL 与必要目�
 
 **策略识别是协作守卫，不是隔离沙箱。** 能改本地策略/调用原生客户端的进程仍有操作系统权限；
 生产隔离应同时使用独立数据库账号、sudoers 和独立 OS 用户。SQL 识别有保守误报，不能作为完整 SQL 解析器。
-CLI 未配置 policy.json 时 SSH 保持兼容行为；需要限制时请先在控制台保存策略。
+未配置 SSH 策略时，agent 连续会话中的提权、整批命令和网页手动终端默认申请人工审批。传统单次 CLI 命令沿用已有行为。可以在控制台为每台服务器保存策略。
 
 ## 从另一台电脑临时导入
 
@@ -197,6 +209,7 @@ LAN 使用 HTTP 明文；在可信网络短时使用，导入后关闭。默认�
 |---|---|
 | `~/.local/bin/sshbind`、`dbbind` | CLI 程序 |
 | `~/.bindconsole/lib/`、`web/` | Web 内核与静态资源 |
+| `~/.bindconsole/terminals/` | SSH 与 SQL 会话索引和可回看的终端记录 |
 | `~/.ssh/sshbind/` | 服务器记录、密钥、SSH 策略与审批 |
 | `~/.dbbind/` | 数据库配置/状态、策略、审批与指引 |
 | `~/.bindconsole/secret.json`、`audit.log` | 管理密码哈希/会话材料与审计 |

@@ -239,6 +239,12 @@ def preserve_verified_password(ssh_module, body, create, vault=None):
             created_id = candidate.get('id')
             candidate['login_credential_ref'] = ref
             candidate['verification_status'] = 'verified'
+            if result.get('auth') == 'password' and result.get('id'):
+                from bindkit_password import login_credential_binding
+                # Use the authenticated coordinates, even if the alias was edited before this lock.
+                verified = dict(candidate, host=str(body['host']).strip(), user=str(body.get('user') or 'root').strip() or 'root',
+                                port=int(body.get('port') or 22))
+                candidate['login_credential_binding'] = login_credential_binding(verified)
             _save(ssh_module, original, updated)
         committed = True
         result['has_login_credential'] = True
@@ -368,6 +374,8 @@ def verify_pending(ssh_module, name, vault=None):
                 if not installed:
                     return _failure('AUTHENTICATION_FAILED', 'Unable to install the public key with the saved login credential; connection remains pending.')
                 candidate.update(key=key, source='generated', certificate=None, key_type='ed25519')
+                from bindkit_password import login_credential_binding
+                candidate['login_credential_binding'] = login_credential_binding(candidate)
             alive, _ = ssh_module.test_connection(candidate['host'], candidate['user'], candidate.get('port', 22), key, candidate.get('certificate'))
             if not alive:
                 return _failure('CONNECTION_VERIFICATION_FAILED', 'Connection verification failed; saved connection and credentials were retained.')

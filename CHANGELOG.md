@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep an ordinary SSH shell or a database connection across calls from the same agent. The web consoles can open a manual terminal, follow live output and replay closed sessions.
+- Approve an ordered batch of privileged SSH commands in one decision. The manual SSH terminal supports interactive `sudo -i`. Managed sudo uses the verified login credential when a separate sudo password is absent.
+
 ## v1.3.0 — 2026-10-30
 
 - Make Web password connections authenticate directly with the saved password, without installing public keys or requiring successful key authentication. Key-based connections and explicit CLI key bootstrap remain available.

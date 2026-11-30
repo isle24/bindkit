@@ -96,7 +96,7 @@ def _error(code, message):
     return {'code': code, 'message': message}
 
 
-def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, transport=None):
+def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, transport=None, record=None):
     """Never send command input until sudo has started the nonce-bound wrapper.
 
     No PTY is allocated: requiretty, PAM multi-factor and interactive su are unsupported.
@@ -119,7 +119,8 @@ def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, 
     else:
         base_argv, environment = transport
         argv = list(base_argv) + [remote]
-    if os.path.basename(argv[0]) == 'ssh': argv.insert(1, '-T')
+    if os.path.basename(argv[0]) == 'ssh':
+        argv[1:1] = ['-T', '-o', 'ControlPath=none', '-o', 'ClearAllForwardings=yes']
     payload = stdin_data.encode('utf-8') if isinstance(stdin_data, str) else (stdin_data or b'')
     if not isinstance(payload, bytes): raise ValueError('stdin_data must be bytes or text')
     started = False; authenticated = False; prompted = False; password = None
@@ -166,28 +167,38 @@ def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, 
                 if len(stdout) + len(stderr) > output_limit:
                     error = _error('OUTPUT_LIMIT', 'Output exceeded the bounded capture limit; do not automatically retry.')
                     break
-                if key.data != 'err' or started: continue
-                if prompt in stderr:
-                    stderr[:] = stderr.replace(prompt, b'', 1)
+                if started:
+                    if record: record(key.data, chunk, password)
+                    continue
+                if key.data != 'err': continue
+                if marker + b'\n' in stderr:
+                    stderr[:] = stderr.replace(marker + b'\n', b'', 1)
+                    started = True; authenticated = True
+                    if record:
+                        record('out', bytes(stdout), password)
+                        record('err', bytes(stderr).replace(prompt, b''), password)
+                    queue(payload)
+                elif plan.get('managed') and (stderr == prompt or stderr.endswith(b'\n' + prompt)):
+                    del stderr[-len(prompt):]
                     if prompted:
                         error = _error('AUTHENTICATION_FAILED', 'Sudo authentication failed or requires an unsupported additional factor.')
                         break
                     prompted = True
-                    if server.get('sudo_auth', 'none') != 'keyring' or not server.get('sudo_credential_ref'):
-                        error = _error('SUDO_CREDENTIAL_REQUIRED', 'Configure a sudo credential in the console or enable NOPASSWD on the server.')
+                    ref = server.get('sudo_credential_ref')
+                    if not ref:
+                        from bindkit_password import verified_login_ref
+                        ref = verified_login_ref(server)
+                    if not ref or server.get('sudo_auth') == 'nopasswd':
+                        error = _error('SUDO_CREDENTIAL_REQUIRED', 'Sudo requires a credential. Check the saved password or server NOPASSWD rule.')
                         break
                     try:
-                        password = vault.get(server['sudo_credential_ref'])
+                        password = vault.get(ref)
                         if not isinstance(password, str) or not password or any(c in password for c in ('\n','\r','\x00')):
                             raise ValueError()
                     except Exception:
                         error = _error('SUDO_CREDENTIAL_UNAVAILABLE', 'Sudo credential unavailable; unlock or configure the OS keyring.')
                         break
                     queue(password.encode('utf-8') + b'\n')
-                if marker + b'\n' in stderr:
-                    stderr[:] = stderr.replace(marker + b'\n', b'', 1)
-                    started = True; authenticated = True
-                    queue(payload)
             if error: break
         if error and proc.poll() is None:
             proc.kill()
@@ -204,11 +215,19 @@ def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, 
             if proc.poll() is None: proc.kill(); proc.wait()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream: stream.close()
+        if record and started:
+            record('out', None, password)
+            record('err', None, password)
     out = bytes(stdout).decode('utf-8', 'replace')
     err = bytes(stderr).replace(prompt, b'').replace(marker + b'\n', b'').decode('utf-8', 'replace')
     if password:
         out = out.replace(password, '[REDACTED]'); err = err.replace(password, '[REDACTED]')
     if not started:
+        if record:
+            record('out', out.encode(), password)
+            record('err', err.encode(), password)
+            record('out', None, password)
+            record('err', None, password)
         if not error and (rc == 255 or rc < 0):
             error = _error('EXECUTION_STATE_UNKNOWN', 'SSH transport was lost without a trusted execution marker; do not automatically retry.')
         elif not error and re.search(r'(requiretty|must have a tty|a terminal is required|no tty|verification code|one.time password)', err, re.I):

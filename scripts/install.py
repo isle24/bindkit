@@ -18,7 +18,8 @@ CONSOLE_MODULES = (
     'bindkit_privilege.py', 'bindkit_connections.py', 'bindkit_ai.py',
     'bindkit_catalog.py', 'bindkit_imports.py', 'bindkit_admin.py',
     'bindkit_orchestration.py', 'bindkit_xshell_crypto.py', 'bindkit_pending.py',
-    'bindkit_password.py', 'bindkit_askpass.py',
+    'bindkit_password.py', 'bindkit_askpass.py', 'bindkit_sessions.py',
+    'bindkit_ssh_terminal.py', 'bindkit_db_terminal.py',
 )
 
 
@@ -109,7 +110,10 @@ def install(source, home, bin_dir=None, console_dir=None, data_dir=None,
                (source / 'dbbind/dbbind', command_dir / 'dbbind', 0o755)]
     for name in CONSOLE_MODULES:
         mapping.append((source / 'bindconsole' / name, console_dir / 'lib' / name, 0o644))
-    for name in ('index.html', 'style.css', 'api.js', 'ui.js', 'app.js', 'pages.js'):
+    for name in ('index.html', 'style.css', 'api.js', 'ui.js', 'app.js', 'pages.js', 'terminals.js',
+                 'vendor/xterm-6.0.0/xterm.js', 'vendor/xterm-6.0.0/xterm.css',
+                 'vendor/xterm-6.0.0/LICENSE', 'vendor/addon-fit-0.11.0/addon-fit.js',
+                 'vendor/addon-fit-0.11.0/LICENSE'):
         mapping.append((source / 'bindconsole/web' / name, console_dir / 'web' / name, 0o644))
     for name in ('VERSION', 'README.md', 'LICENSE', 'AGENT.md', 'requirements-integrations.txt'):
         mapping.append((source / name, data_dir / name, 0o644))

@@ -2,6 +2,8 @@
 import copy
 from contextlib import contextmanager
 from datetime import datetime
+import hashlib
+import json
 import re
 import uuid
 
@@ -13,6 +15,21 @@ def is_password(server):
     if mode is not None:
         return mode == 'password'
     return not server.get('key') and bool(server.get('login_credential_ref') or server.get('encrypted_login_ref'))
+
+
+def login_credential_binding(server):
+    identity = [server.get(field) for field in ('id', 'host', 'port', 'user', 'login_credential_ref')]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def verified_login_ref(server):
+    """Only password-authenticated coordinates may supply a saved login secret to sudo."""
+    ref = server.get('login_credential_ref')
+    if not ref or not server.get('installed') or server.get('verification_status') != 'verified':
+        return None
+    if is_password(server) or (server.get('id') and server.get('login_credential_binding') == login_credential_binding(server)):
+        return ref
+    return None
 
 
 def _login_secret(server, vault):

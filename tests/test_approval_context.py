@@ -38,6 +38,44 @@ class ApprovalContextTests(unittest.TestCase):
     def test_root_plan_requires_approval_even_without_sudo_text(self):
         self.assertEqual(self.gate()['decision'], 'ask')
 
+    def test_batch_redacts_each_step_and_keeps_the_raw_fingerprint(self):
+        commands = ['export token=fixture-sensitive', 'pwd', 'printf "last step"',
+                    'export password=fixture-more;pwd', 'run --password fixture-extra&&id']
+        context = dict(self.context, operation='sudo_batch', commands=commands)
+        first = self.gate('batch', context)
+        row = self.p.get_approval('ssh', first['request_id'])
+        self.assertIn('"pwd"', row['target'])
+        expected = ['export token=***', 'pwd', 'printf "last step"', 'export password=***;pwd', 'run --password ***&&id']
+        display = json.loads(row['target'])
+        self.assertEqual(display['commands'], expected)
+        self.assertEqual(display['target_uid'], 0)
+        self.assertEqual(display['connection'], self.context['connection'])
+        changed = self.gate('batch', dict(context, commands=['export token=fixture-other', *commands[1:]]))
+        self.assertNotEqual(changed['request_id'], first['request_id'])
+        self.approve(first)
+        permitted = self.gate('batch', context)
+        self.p.finish_approval('ssh', first['request_id'], permitted['approval_lease'], True)
+        for audit in self.p.read_audit('ssh'):
+            if audit['request_id'] == first['request_id']:
+                self.assertEqual(json.loads(audit['target'])['commands'], expected, audit['decision'])
+        self.assertNotIn('fixture-sensitive', json.dumps(self.p.list_approvals('ssh') + self.p.read_audit('ssh')))
+
+    def test_invalid_or_incomplete_review_display_cannot_be_approved(self):
+        context = dict(self.context, operation='sudo_batch', commands=['pwd', 'id'])
+        first = self.gate('batch', context)
+        row = self.p.get_approval('ssh', first['request_id'])
+        original = json.loads(row['target'])
+        for broken in ('{', json.dumps(dict(original, commands=[])), json.dumps(dict(original, commands=['pwd']))):
+            self.p._save_approval('ssh', dict(row, target=broken))
+            with self.assertRaises(ValueError):
+                self.approve(first)
+            self.assertEqual(self.p.get_approval('ssh', first['request_id'])['status'], 'pending')
+        fresh = self.gate('batch', context)
+        self.assertNotEqual(fresh['request_id'], first['request_id'])
+        with self.assertRaises(ValueError):
+            self.approve(first)
+        self.approve(fresh)
+
     def test_allowlisted_ordinary_target_is_exempt_but_uid_zero_is_not(self):
         ordinary = dict(self.context, target_user='app', target_uid=1001, approval_exempt=True)
         self.assertEqual(self.gate(context=ordinary)['decision'], 'allow')

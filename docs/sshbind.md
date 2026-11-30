@@ -30,7 +30,7 @@ FinalShell 先预览：`sshbind import finalshell`；明确执行密码型连接
 `sshbind remove NAME` 可能吊销远端公钥，属于有副作用的管理操作；务必确认目标与备用登录方式。
 不要由 agent 擅自移除连接或使用破坏性选项。不要手工修改 `~/.ssh/config` 的 sshbind 托管块。
 
-Web 中的 sudo=allow/ask/deny 通过策略守卫作用于 exec；默认无策略时保持原兼容行为。
+Web 中的 sudo=allow/ask/deny 作用于 exec 和网页手动终端。尚未配置策略时，连续会话的提权、批次及手动终端默认需要人工审批，传统单次命令沿用已有行为。
 它不能撤销 root 账号本身的权限，也不能代替 sudoers。
 
 添加失败的提示区分 `AUTHENTICATION_FAILED`（密码认证）、`REMOTE_KEY_INSTALL_FAILED`（远端公钥写入）和 `KEY_LOGIN_VERIFICATION_FAILED`（密码认证、公钥写入已完成，但免密验证失败），不回显密码或原始诊断文本。
@@ -39,7 +39,7 @@ Web 中的 sudo=allow/ask/deny 通过策略守卫作用于 exec；默认无策�
 ## 无需删除别名的凭据维护
 
 Web 编辑允许更新 host/user/port、登录密码或私钥。密码连接会验证并更新本机保存的密码；既有密钥连接仍可显式重绑公钥。不修改远端账号密码。
-验证成功才保存连接；旧本机和远端密钥保留，不自动吊销。sudo 密码为独立的仅写入字段，保存到运行 BindKit 本机的系统钥匙串。
+验证成功后保存连接，旧密钥可继续使用。独立 sudo 密码保存在运行 BindKit 的本机系统钥匙串。未配置独立密码时，受管 sudo 提示认证后会使用该账号已验证并保存的登录密码。通过密码验证后安装密钥的连接也可使用这个回退。历史密钥连接需要先验证并保存登录密码。独立密码错误时会报告认证失败。
 安装可选依赖：`bash install.sh --with-integrations`。字段留空不修改，显式清除会删除对应钥匙串项。
 
 ```bash
@@ -50,6 +50,20 @@ sshbind exec --json --as-user root demo-server 'id'
 普通身份须位于服务器允许列表并解析出普通 UID，才可免身份审批；root/敏感/未知身份和嵌套命令仍审批。
 受管理 sudo 会在实际密码提示时代输；NOPASSWD/认证缓存不发送密码。TTY/MFA 和复杂交互形式不支持自动认证。
 `--stdin` 显式启用命令输入；选项仍在别名前。执行状态未知时禁止自动重试。
+
+## 同一 agent 的连续操作
+
+BindKit 按 agent 标识和服务器别名复用普通用户的远端 shell。Codex 自动使用聊天标识，其他执行器可由宿主设置 `BINDKIT_AGENT_ID`。每个 agent 使用独立的值。普通 Linux 登录需要远端提供 Bash 与 util-linux 的 `setpriv`。前一次 `cd` 或 `export` 的结果在同一 shell 的后续命令中可见。CLI 继续分别返回 stdout、stderr 和远端退出码。
+
+实际登录 UID 为 0 或远端不具备普通 shell 所需工具时，命令在独立进程中执行，仍归入同一会话记录。JSON 中的 `persistent_shell` 可用于识别这种情况。提权命令使用受管执行入口。需要按顺序执行多条已知命令时，把完整命令逐条作为参数传入：
+
+```bash
+sshbind exec --json --as-user root --batch demo-server 'id -u' 'uptime'
+```
+
+别名的 sudo 策略决定允许、拒绝或申请人工批准。批准绑定当前批次、身份、连接与策略。批次接受命令参数，遇到非零退出码即停止。若需要根据输出临时决定下一条 root 命令，可在网页手动终端输入 `sudo -i`，以 `exit` 退出 root shell。手动终端的密码提示由操作者应答，隐藏输入不会进入记录。
+
+从「SSH 终端」选择 agent 会话即可旁观或回看。关闭网页标签后可在同一有效登录中重新打开手动终端；「结束会话」会关闭连接。命令行使用 `sshbind session close demo-server` 结束当前 agent 的会话。
 
 服务器页「导入连接」先预览 Xshell `.xsh`/普通 ZIP、FinalShell SSH JSON 或 OpenSSH config，选择条目后补充凭据。
 可多选文件/选择目录/导入 ZIP 格式 `.xts`。提供一次 Xshell 主密码或源 Windows 身份后批量恢复支持版本的密码，不读取引用密钥文件、不执行代理/本地命令、不覆盖现有别名。

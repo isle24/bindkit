@@ -15,10 +15,11 @@ class ConnectionError(RuntimeError):
 
 
 def public_credential_status(server, vault=None):
-    from bindkit_password import is_password
+    from bindkit_password import is_password, verified_login_ref
     return {'has_key': bool(server.get('key') and os.path.isfile(server['key'])),
             'auth_type': 'password' if is_password(server) else 'key',
             'has_login_credential': bool(server.get('login_credential_ref')),
+            'has_sudo_login_fallback': bool(verified_login_ref(server)),
             'sudo_auth': server.get('sudo_auth', 'none'),
             'has_sudo_credential': bool(server.get('sudo_credential_ref')),
             'keychain': vault.status() if vault else None}
@@ -93,18 +94,17 @@ def update_connection(ssh_module, name, body, vault=None):
         state = ssh_module.load_state()
         old = state.get('servers', {}).get(name)
         if old is None: raise ConnectionError('Connection does not exist.', 'NOT_FOUND')
-        from bindkit_password import is_password, _update_locked
+        from bindkit_password import is_password, login_credential_binding, verified_login_ref, _update_locked
+        from bindkit_pending import _cleanup_staged, _save, _vault
         if 'private_key' not in body and (is_password(old) or (not old.get('key') and old.get('auth_type') != 'key')):
             return _update_locked(ssh_module, name, body, state, old, vault)
         candidate = _validate(old, body)
+        if 'private_key' in body and is_password(old) and verified_login_ref(old):
+            candidate['login_credential_binding'] = login_credential_binding(old)
         clearing = bool(body.get('clear_sudo_password') and old.get('sudo_credential_ref'))
-        if 'sudo_password' in body or clearing:
-            if vault is None:
-                from bindkit_vault import Vault
-                vault = Vault()
-            if not vault.status()['available']:
-                raise ConnectionError('OS keyring unavailable; unlock or install the optional runtime.', 'VAULT_UNAVAILABLE')
-        owned_paths = []; new_ref = None; committed = False; config_written = False
+        if 'login_password' in body or 'sudo_password' in body or clearing:
+            vault = _vault(vault)
+        owned_paths = []; new_refs = []; committed = False
         cleared = False; previous_secret = None
         try:
             if 'private_key' in body:
@@ -143,43 +143,38 @@ def update_connection(ssh_module, name, body, vault=None):
                     raise ConnectionError('Replacement connection verification failed; the previous connection was retained.', 'CONNECTION_VERIFICATION_FAILED')
                 candidate['installed'] = True
                 candidate['verification_status'] = 'verified'; candidate['usable'] = True
-            if 'sudo_password' in body:
-                new_ref = vault.new_ref('sudo')
-                vault.set(new_ref, body['sudo_password'])
-                candidate['sudo_credential_ref'] = new_ref
+            candidate['id'] = old.get('id') or str(uuid.uuid4())
+            for purpose in ('login', 'sudo'):
+                field = purpose + '_password'
+                if field in body:
+                    new_ref = vault.new_ref(purpose); new_refs.append(new_ref)
+                    vault.set(new_ref, body[field])
+                    candidate[purpose + '_credential_ref'] = new_ref
+            if 'login_password' in body:
+                candidate['login_credential_binding'] = login_credential_binding(candidate)
             if clearing:
                 previous_secret = vault.get(old['sudo_credential_ref'])
-                vault.delete(old['sudo_credential_ref'])
                 cleared = True
-            candidate['id'] = old.get('id') or str(uuid.uuid4())
+                vault.delete(old['sudo_credential_ref'])
             candidate['revision'] = int(old.get('revision', 0)) + 1
             candidate['name'] = name
             updated = copy.deepcopy(state); updated['servers'][name] = candidate
-            # Roll back the derived SSH config if state persistence fails.
-            config_written = True
-            ssh_module.write_ssh_config(updated['servers'])
-            ssh_module.save_state(updated)
+            _save(ssh_module, state, updated)
             committed = True
         except (Exception, SystemExit) as exc:
             rollback_failed = False
             if cleared and previous_secret is not None:
                 try: vault.set(old['sudo_credential_ref'], previous_secret)
                 except Exception: rollback_failed = True
-            if config_written:
-                try: ssh_module.write_ssh_config(state['servers'])
-                except (Exception, SystemExit): rollback_failed = True
             if rollback_failed:
                 raise ConnectionError('Connection update failed and configuration or credential restoration failed; inspect the managed connection and keyring before retrying.', 'ROLLBACK_FAILED') from None
             if isinstance(exc, ConnectionError): raise
             raise ConnectionError('Connection update failed; previous connection state was retained.', 'CONNECTION_UPDATE_FAILED') from None
         finally:
             if not committed:
-                if new_ref:
-                    try: vault.delete(new_ref)
-                    except Exception: pass
-                for path in owned_paths:
-                    try: os.unlink(path)
-                    except FileNotFoundError: pass
+                _cleanup_staged(ssh_module, vault, new_refs, owned_paths)
+        if 'login_password' in body and old.get('login_credential_ref'):
+            _cleanup_staged(ssh_module, vault, [old['login_credential_ref']])
         return {'ok': True, 'name': name, 'id': candidate['id'], 'revision': candidate['revision'],
                 'changed': [field for field in ('host','user','port','private_key','login_password','sudo_auth','sudo_password','clear_sudo_password') if field in body],
                 'credential_status': public_credential_status(candidate, vault)}

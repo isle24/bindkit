@@ -40,6 +40,8 @@ def connection_context(record, tool='ssh'):
         identity = {field: record.get(field) for field in
                     ('key', 'fingerprint', 'certificate', 'created_at', 'sudo_auth', 'sudo_credential_ref',
                      'auth_type', 'login_credential_ref', 'encrypted_login_ref')}
+        if record.get('login_credential_binding'):
+            identity['login_credential_binding'] = record['login_credential_binding']
     else:
         identity = {field: record.get(field) for field in
                     ('engine', 'database', 'file', 'via', 'via_ssh', 'docker_exec', 'config_file')}

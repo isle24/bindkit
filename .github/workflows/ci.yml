@@ -21,9 +21,16 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install SQLite client (Linux)
+      - name: Enable isolated native database fixtures (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y sqlite3 openssh-client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sqlite3 openssh-client postgresql mysql-server mysql-client
+          pg_server=$(ls -v /usr/lib/postgresql/*/bin/postgres | tail -1)
+          test -x "$pg_server"
+          echo "BINDKIT_TEST_PG_BINDIR=$(dirname "$pg_server")" >> "$GITHUB_ENV"
+          echo "BINDKIT_TEST_MYSQLD=$(command -v mysqld)" >> "$GITHUB_ENV"
+          echo "BINDKIT_TEST_MYSQL=$(command -v mysql)" >> "$GITHUB_ENV"
       - name: Install optional cipher and local SSH test dependencies
         run: python3 -m pip install pycryptodome==3.23.0 paramiko==4.0.0
       - run: python3 scripts/test.py

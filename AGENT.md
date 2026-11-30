@@ -25,9 +25,21 @@ whose execution state is unknown; report it for human investigation.
 For an approved identity switch use `sshbind exec --json --as-user app <alias> 'id'`.
 Only positively resolved ordinary users explicitly allowed in that alias's policy can skip identity approval.
 UID 0, sensitive/unresolved identities and nested privilege operations still require policy checks.
-The operating system must authorize the switch. Configure sudo credentials through the console's
-write-only field; credentials are stored in the local OS keychain, separately from the login credential.
+The operating system must authorize the switch. An explicitly saved sudo credential takes precedence.
+If a separate sudo password is absent, managed sudo can use the saved login password after an
+authentication prompt. The login credential must have been verified for this account, including
+on a connection provisioned by password-assisted key setup. The OS keychain holds the credentials.
 Do not pass sudo passwords through command arguments, command stdin, chat or configuration files.
+
+In Codex the same chat and alias reuse an ordinary shell or database connection. Other agents can
+set a unique stable BINDKIT_AGENT_ID. Check session_id and, on SSH, persistent_shell before relying
+on shell state. Root logins and servers missing the ordinary shell requirements execute per command.
+For an explicitly authorized sequence, pass one complete shell command per argument to
+`sshbind exec --json --as-user root --batch ALIAS 'command1' 'command2'`. Under ask policy obtain
+one human approval for the complete list. Stop on an unknown result. Web manual SSH terminals support
+interactive sudo; the agent uses the managed command path. End a session with
+`sshbind session close ALIAS` or `dbbind session close ALIAS`. Submit one SQL statement per request
+in a continuous database session. Apply the same database write flags and resource limits to each one.
 
 Independent AI review is off by default. The human may configure it in the AI settings page with
 explicit SSH/database alias scopes. Auto mode may approve a pending eligible request within the same

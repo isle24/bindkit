@@ -31,9 +31,12 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(os.access(tool, os.X_OK))
             p = subprocess.run([str(tool), '--help'], env=env, capture_output=True, timeout=10)
             self.assertEqual(p.returncode, 0, p.stderr)
-        for name in ('bindkit_policy.py', 'bindkit_console.py'):
+        for name in ('bindkit_policy.py', 'bindkit_console.py', 'bindkit_sessions.py',
+                     'bindkit_ssh_terminal.py', 'bindkit_db_terminal.py'):
             self.assertTrue((self.home / '.bindconsole/lib' / name).is_file())
-        self.assertTrue((self.home / '.bindconsole/web/index.html').is_file())
+        for name in ('index.html', 'terminals.js', 'vendor/xterm-6.0.0/xterm.js',
+                     'vendor/xterm-6.0.0/xterm.css', 'vendor/addon-fit-0.11.0/addon-fit.js'):
+            self.assertTrue((self.home / '.bindconsole/web' / name).is_file(), name)
         self.assertFalse((self.home / '.bindconsole/secret.json').exists())
         self.assertFalse((self.home / '.dbbind/config.json').exists())
 
