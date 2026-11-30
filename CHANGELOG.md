@@ -3,7 +3,9 @@
 ## v1.4.1 — 2026-11-30
 
 - Review and decide a pending request directly in its SSH or SQL terminal. A single approval can open the operator's SSH terminal or submit the original SQL statement with its original permission flags.
-- An agent can use `--wait-approval SECONDS` to continue its original call after a human approves it. The CLI prints the request ID and terminal link while waiting. A caller that has already returned can retry the approved operation once.
+- Take over a running agent SSH or SQL session from the web console. Enter commands on the same shell or queries on the same database connection, then return control to the agent. Manual input can be authorized for 1–60 minutes on the current login and session.
+- An agent can use `--wait-approval SECONDS` to receive the result in the original call. Eligible requests can use the configured independent AI reviewer. When human approval is needed, the console and CLI explain why. A caller that has already returned can retry the approved operation once.
+- Recognize simple HTTP(S) GET and HEAD commands on verified ordinary persistent SSH shells, including literal URL paths containing privilege-related words.
 
 ## v1.4.0 — 2026-11-30
 

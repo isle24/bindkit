@@ -40,6 +40,46 @@ class ApprovalContextTests(unittest.TestCase):
     def test_root_plan_requires_approval_even_without_sudo_text(self):
         self.assertEqual(self.gate()['decision'], 'ask')
 
+    def test_timed_operator_permission_applies_only_to_this_humans_manual_input(self):
+        self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        sql = 'INSERT INTO notes VALUES (73)'
+
+        def query(actor, sid='shared'):
+            return self.p.gate_db('demo', sql, 'sqlite', 'main', requested_write=True, requester=actor,
+                context={'connection': {'session_id': sid}, 'operation': 'exec'})
+
+        waiting = query('ai')['request_id']
+        future = self.p.time.time() + 30
+        revision = self.p.policy_revision('db')
+        with self.p.manual_session_authorization('db', 'demo', 'shared', owner_scope='first', expires_at=future,
+                                                 revision=revision):
+            self.assertEqual(self.p.operator_owner(), 'first')
+            self.assertEqual(query('web')['decision'], 'allow')
+            self.assertEqual(query('ai')['request_id'], waiting)
+            self.assertEqual(query('web', 'other')['decision'], 'ask')
+            with self.p.terminal_approval_request(expected=waiting):
+                self.assertEqual(query('web')['decision'], 'deny')
+            self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}, 'approval_ttl_s': 300}})
+            self.assertEqual(query('web')['decision'], 'ask')
+            self.p.write_policy('db', {'defaults': {'max_level': 'read'}})
+            self.assertEqual(query('web')['decision'], 'deny')
+        self.assertIsNone(self.p.operator_owner())
+        self.assertEqual(self.p.get_approval('db', waiting)['status'], 'pending')
+        self.assertTrue(any(r['actor'] == 'web' and r['decision'] == 'allow' and '限时' in (r.get('note') or '')
+                            for r in self.p.read_audit('db')))
+
+        self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        with self.p.manual_session_authorization('db', 'demo', 'shared', owner_scope='first', expires_at=future - 60,
+                                                 revision=revision):
+            first = query('web')['request_id']
+        with self.p.manual_session_authorization('db', 'demo', 'shared', owner_scope='second'):
+            second = query('web')['request_id']
+        self.assertEqual(len({first, second, waiting}), 3)
+        self.p.approve('db', first)
+        self.assertEqual(query('ai')['request_id'], waiting)
+        with self.p.manual_session_authorization('db', 'demo', 'shared', owner_scope='second'):
+            self.assertEqual(query('web')['request_id'], second)
+
     def test_each_approval_links_to_its_workspace_on_the_running_console(self):
         self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
         console = SimpleNamespace(running_console_url=lambda: 'http://127.0.0.1:18500/')
@@ -122,6 +162,16 @@ class ApprovalContextTests(unittest.TestCase):
         self.assertNotIn('consume', decisions)
         self.p.finish_approval('ssh', first['request_id'], permitted['approval_lease'], started=None)
         self.assertEqual(self.p.get_approval('ssh', first['request_id'])['status'], 'consumed')
+
+    def test_manual_ssh_approval_records_the_operator_that_ran_it(self):
+        def gate():
+            return self.p.gate_ssh('demo', 'id', requester='web', context=self.context)
+        request = gate()['request_id']
+        self.p.approve('ssh', request)
+        lease = gate()['approval_lease']
+        self.p.finish_approval('ssh', request, lease, started=True)
+        rows = [r for r in self.p.read_audit('ssh') if r['request_id'] == request and r['decision'] == 'consume']
+        self.assertEqual([r['actor'] for r in rows], ['web'])
 
     def test_database_approval_binds_connection_and_policy(self):
         self.p.write_policy('db', {'version': 1, 'defaults': {'max_level': 'write', 'approval': {'write': True}}})

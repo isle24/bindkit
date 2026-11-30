@@ -66,7 +66,21 @@ class AITests(unittest.TestCase):
     def review(self, **kwargs): return self.c.review('ssh', 'apr_test', self.ctx, self.policy, **kwargs)
     def test_off_is_default_and_does_not_call_provider(self):
         self.assertEqual(self.c.get_config()['mode'], 'off')
-        self.assertEqual(self.review()['decision'], 'human'); self.assertFalse(self.provider.payloads)
+        self.assertEqual(self.review(), {'decision': 'human', 'reason': 'review_disabled'})
+        self.assertFalse(self.provider.payloads)
+
+    def test_alias_outside_exact_tool_scope_has_a_specific_manual_reason(self):
+        self.enable(scopes={'ssh': ['lab-other'], 'db': ['lab']})
+        self.assertEqual(self.review(), {'decision': 'human', 'reason': 'alias_out_of_scope'})
+        self.assertFalse(self.provider.payloads)
+
+    def test_malformed_stored_scope_never_matches_alias_substrings(self):
+        self.enable()
+        config = self.c._config()
+        config['scopes']['ssh'] = 'lab-other'
+        self.ai._write(self.c.home / 'config.json', config)
+        self.assertEqual(self.review(), {'decision': 'human', 'reason': 'alias_out_of_scope'})
+        self.assertFalse(self.provider.payloads)
     def test_keychain_only_and_public_config_never_returns_secret(self):
         result = self.enable(api_key='synthetic-secret')
         self.assertTrue(result['has_api_key'])
@@ -141,6 +155,17 @@ class AITests(unittest.TestCase):
         self.assertTrue(self.c.process_one(self.policy))
         self.assertEqual(self.c.job_result(first)['decision'], 'approve')
         self.assertFalse(self.c.process_one(self.policy))
+
+    def test_queue_and_model_share_the_approval_display_sql_redaction(self):
+        from bindkit_policy import redact_sql
+        self.enable(scopes={'ssh': [], 'db': ['lab']})
+        sql = "INSERT INTO accounts(api_key) VALUES ('private-sql-fixture')"
+        context = dict(self.ctx, sql=sql)
+        del context['command']
+        self.c.enqueue('db', 'apr_test', context)
+        self.assertFalse(b'private-sql-fixture' in (self.c.home / 'jobs.sqlite').read_bytes())
+        self.assertTrue(self.c.process_one(self.policy))
+        self.assertEqual(self.provider.payloads[0]['sql'], redact_sql(sql))
     def test_cancel_during_model_call_prevents_approval(self):
         self.enable(); job = self.c.enqueue('ssh', 'apr_test', self.ctx)
         self.provider.hook = lambda: self.c.cancel(job)

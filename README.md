@@ -13,7 +13,7 @@ It runs on macOS and Linux with Python 3.9+; the core has no pip dependencies.
 |---|---|
 | `sshbind` | Web 密码登录与钥匙串保存，私钥/SSH agent 认证，显式公钥绑定，会话导入，远程执行 |
 | `dbbind` | MySQL、PostgreSQL、SQLite；配置文件管理；结构查询、SQL 执行、导出 |
-| Web 控制台 | SSH 交互终端、SQL 查询、agent 会话实时旁观与回放、连接管理、审批和审计 |
+| Web 控制台 | SSH 交互终端、SQL 查询、agent 会话实时观看、接管与回放、连接管理、审批和审计 |
 
 ## 一键安装
 
@@ -102,7 +102,11 @@ sudo 优先使用单独保存的密码。没有单独配置时，受管执行会
 
 在统一后台打开「SSH 终端」或「SQL 终端」，选择一个已启用的别名即可手动输入命令或 SQL。也可以直接访问 `/ssh/#/terminals` 和 `/db/#/terminals`。手动 SSH 终端支持方向键、Ctrl+C、窗口缩放和交互式 `sudo -i`。遇到待审批时，在当前终端核对请求，选择「批准并连接」打开自己的 SSH 会话，或「批准并执行」按原权限执行刚提交的 SQL。
 
-同一 Codex 聊天里的 `sshbind exec` 和 `dbbind exec` 自动续接该别名的会话。其他 agent 可以为每个会话设置稳定且独立的 `BINDKIT_AGENT_ID`。网页可实时旁观 agent，也可查看已结束的会话。SSH 与数据库的使用条件分别见 [SSH 使用指南](docs/sshbind.md) 和 [数据库指南](docs/dbbind.md)。
+同一 Codex 聊天里的 `sshbind exec` 和 `dbbind exec` 自动续接该别名的会话。其他 agent 可以为每个会话设置稳定且独立的 `BINDKIT_AGENT_ID`。在网页选择正在运行的 agent 会话，点「接管输入」后，可以在原 SSH 会话提交完整命令，或在原数据库连接执行 SQL。点「交还给 Agent」后，agent 可继续使用原来的目录、环境或数据库事务。两边的输入与结果都保留在同一份记录中。已结束的会话可以回放。 [SSH 使用指南](docs/sshbind.md) · [数据库指南](docs/dbbind.md)
+
+接管时可选择「按当前策略审批」或「限时手动免审」，时长为 1 至 60 分钟。自己打开的网页终端也支持限时授权。遇到自己提交的待审批操作，可以选「批准并限时手动免审…」一次执行原操作，再开启手动免审。授权绑定当前网页登录和连接，到期或提前交还后终止。数据库账号权限、资源范围和所选写入级别继续生效。正在其他网页登录中操作的会话只供观看。
+
+在 agent 的待审批卡片上选「限时接管并批准一次…」，可以先取得输入权，再批准卡片上的原申请。你交还输入权后，仍在等待且授权有效的原调用会继续。在此期间手动输入的命令和 SQL 会以网页操作者的身份记录。
 
 ```bash
 sshbind exec --json --wait-approval 120 --as-user root --batch demo-server 'id -u' 'uptime'
@@ -162,7 +166,7 @@ Web 策略进一步限制 sudo、最大 SQL 等级、库/表/schema 白名单和
 | 5 | `AUTHZ_DENIED` / `SUDO_DENIED` | 停止；由管理员调整策略 |
 | 6 | `APPROVAL_REQUIRED` | 打开提示中的地址审批，再原样重试一次 |
 
-在连续 agent 会话里为 `exec` 加上 `--wait-approval 120`，原调用最多等待人工决定 120 秒。CLI 会把请求 ID 和终端链接写到 stderr。你在网页终端批准后，仍在等待的原调用会继续，结果返回原调用并出现在会话记录里。已经返回退出码 6 的调用，仍由原 agent 在获批后原样重试一次。
+在连续 agent 会话里为 `exec` 加上 `--wait-approval 120`，符合条件的请求会先尝试已配置的独立 AI 审核。需要人工时，CLI 会把原因、请求 ID 和终端链接写到 stderr，原调用最多等待 120 秒。在网页终端批准后，结果返回原调用并出现在会话记录里。若此时正在手动接管，原调用会在剩余等待时间内等到交还后再执行。已经返回退出码 6 的调用，仍由原 agent 在获批后原样重试一次。
 
 DB 审批绑定引擎、实际默认库和 SQL；切换库不能复用原批准。
 `export` 与 `exec` 使用相同策略。完整规则见 [安全与策略说明](docs/security-model.md)。

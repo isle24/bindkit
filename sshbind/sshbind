@@ -1632,12 +1632,12 @@ def _self_module():
     return types.SimpleNamespace(**globals())
 
 
-def _policy_gate_ssh(alias, command, context=None):
+def _policy_gate_ssh(alias, command, context=None, requester='ai'):
     mod = load_policy_module()
     if mod is None:
         return None
     try:
-        return mod.gate_ssh(alias, command, requester="ai", **({"context": context} if context is not None else {}))
+        return mod.gate_ssh(alias, command, requester=requester, **({"context": context} if context is not None else {}))
     except Exception:                          # noqa: BLE001 —— 闸门绝不抛给主流程
         return {"decision": "deny", "code": "AUTHZ_DENIED",
                 "message": "策略校验内部错误，已按 fail-closed 拒绝",
@@ -1649,7 +1649,7 @@ def _emit_gate_ssh(args, gate, command):
     code = gate.get("code") or "AUTHZ_DENIED"
     rc = gate.get("exit_code", SSH_APPROVAL_RC.get(code, 1))
     err = {"code": code, "message": gate.get("message") or "授权校验未通过"}
-    for key in ("hint", "request_id", "expires_at"):
+    for key in ("hint", "request_id", "expires_at", "ai_review_reason", "ai_review_message"):
         if gate.get(key):
             err[key] = gate[key]
     if getattr(args, "json", False):
@@ -1667,6 +1667,8 @@ def _emit_gate_ssh(args, gate, command):
         print("     request_id: %s" % err["request_id"], file=sys.stderr)
     if err.get("expires_at"):
         print("     过期时间: %s" % err["expires_at"], file=sys.stderr)
+    if err.get("ai_review_message"):
+        print("     [%s] %s" % (err["ai_review_reason"], err["ai_review_message"]), file=sys.stderr)
     if err.get("hint"):
         print("     %s" % err["hint"], file=sys.stderr)
     sys.stderr.flush()
@@ -2370,9 +2372,20 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
         command = "\n".join(batch)
     plan = None
     context = None
+    http_args = None
+    if terminal and as_user is None and stdin_data is None and hasattr(mod, "literal_http_read_args"):
+        http_args = mod.literal_http_read_args(command)
+        if http_args:
+            terminal.prepare_shell(args.timeout)
+            if (terminal.persistent_shell and terminal.login_uid >= 1000
+                    and server["user"].lower() not in privilege._SENSITIVE):
+                context = {"operation": "ordinary_http_read", "managed": False, "target_user": server["user"],
+                           "target_uid": terminal.login_uid, "connection": terminal.binding}
+        if context is None:
+            http_args = None
     managed_enabled = (as_user or terminal or _is_password(server) or server.get("login_credential_binding")
                        or server.get("sudo_auth") in ("keyring", "nopasswd"))
-    if privilege and managed_enabled:
+    if privilege and managed_enabled and http_args is None:
         try:
             raw = mod.read_policy("ssh") if mod else {}
             effective = mod.effective_ssh_policy(raw.get("data") or {}, args.name) if mod else {}
@@ -2408,17 +2421,21 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
         context.update(operation="sudo_batch", commands=list(batch))
     if terminal and context is not None:
         context["session_id"] = terminal.sid
+    if context is not None and orchestration and batch is None:
+        context["ai_reviewable"] = stdin_data is None and not orchestration.protected_operation(command)
     gate_command = "依次执行以下命令，遇错停止" if batch is not None else command
     revision = mod.policy_revision("ssh") if mod and context else None
-    gate = _policy_gate_ssh(args.name, gate_command, context=context)
+    requester = 'web' if terminal and mod.operator_owner() else 'ai'
+    gate = _policy_gate_ssh(args.name, gate_command, context=context, requester=requester)
     if gate and gate.get("decision") == "ask" and mod and orchestration and batch is None:
         review_context = {"policy_revision": revision, "operation": "as_user" if as_user else "sudo",
             "resource": {"alias": args.name, "host": server["host"], "port": server["port"], "user": server["user"]},
             "target_user": (plan or {}).get("target_user"), "target_uid": (context or {}).get("target_uid"),
             "effective_level": "sudo", "hard_allowed": True,
-            "protected": orchestration.protected_operation(command) or stdin_data is not None, "command": command}
+            "protected": not (context or {}).get("ai_reviewable"), "command": command,
+            "protected_reason": "stdin_requires_human" if stdin_data is not None else "protected_operation"}
         gate = orchestration.review_gate("ssh", gate, review_context, mod,
-            lambda: _policy_gate_ssh(args.name, gate_command, context=context))
+            lambda: _policy_gate_ssh(args.name, gate_command, context=context, requester=requester))
     if gate and gate.get("decision") in ("deny", "ask"):
         return gate
     t0 = time.monotonic()
@@ -2466,7 +2483,7 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
         if not terminal.check_alive():
             return {"decision": "deny", "code": "CONNECTION_CHANGED", "message": "SSH 会话已失效，请重新打开。"}
         terminal.record_command(command)
-        rc, out, err = terminal.run_shell(command, stdin_data, args.timeout)
+        rc, out, err = terminal.run_shell(shlex.join(http_args) if http_args else command, stdin_data, args.timeout)
     else:
         try:
             rc, out, err = _run_connection(server, command, stdin_data=stdin_data, timeout=args.timeout)

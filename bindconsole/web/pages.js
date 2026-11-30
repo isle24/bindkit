@@ -1582,6 +1582,9 @@
     }
     card.appendChild(top);
     card.appendChild(approvalTarget(approval));
+    if (approval.status === 'pending' && approval.raw.ai_review_message) {
+      card.appendChild(UI.el('p', { 'class': 'approval-note', text: 'AI 审批 · ' + approval.raw.ai_review_message }));
+    }
 
     var meta = UI.el('div', { 'class': 'approval-meta' });
     if (sessionId) {
@@ -1713,7 +1716,7 @@
       if (canApprove(approval)) {
         row.appendChild(makeBtn('批准（一次性）', 'approve-once-' + approval.id, { consumes: 1 }));
       }
-      if (!sessionApproval(approval.action) && approval.raw.human_only !== true) {
+      if (!sessionApproval(approval.action) && approval.raw.human_only !== true && approval.raw.single_use !== true) {
         row.appendChild(makeBtn('批准 5 分钟', 'approve-ttl-' + approval.id, { ttl_s: 300 }));
         row.appendChild(makeBtn('批准 10 次', 'approve-consumes-' + approval.id, { consumes: 10 }));
       }

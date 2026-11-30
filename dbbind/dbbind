@@ -212,7 +212,7 @@ def error_payload(code, message, hint=None, extra=None):
     err = {"code": code, "message": redact(message)}
     if hint:
         err["hint"] = redact(hint)
-    for key in ("request_id", "expires_at"):
+    for key in ("request_id", "expires_at", "ai_review_reason", "ai_review_message"):
         if extra and extra.get(key):
             err[key] = extra[key]
     return {"ok": False, "error": err, **({"session_id": extra["session_id"]} if extra and extra.get("session_id") else {})}
@@ -236,6 +236,9 @@ def report_error(exc):
                       file=sys.stderr)
             if payload["error"].get("expires_at"):
                 print("     过期时间: %s" % payload["error"]["expires_at"],
+                      file=sys.stderr)
+            if payload["error"].get("ai_review_message"):
+                print("     [%s] %s" % (payload["error"]["ai_review_reason"], payload["error"]["ai_review_message"]),
                       file=sys.stderr)
         if exc.hint:
             print("     " + redact(exc.hint), file=sys.stderr)
@@ -2966,6 +2969,9 @@ def _policy_gate_db(rec, sql, requested_write, requested_unsafe, operation="exec
                 identity["session_id"] = session_id
             return identity
         context = {"connection": connection(rec), "operation": operation} if orchestration else None
+        if context:
+            transport_requires_human = context["connection"].get("transport_requires_human")
+            context["ai_reviewable"] = not transport_requires_human and not orchestration.protected_operation(sql)
         checked = False
         def recheck():
             nonlocal checked
@@ -2992,7 +2998,8 @@ def _policy_gate_db(rec, sql, requested_write, requested_unsafe, operation="exec
                 "resource": {"alias": rec["name"], **{field: rec.get(field) for field in ("engine", "host", "port", "user", "database")}},
                 "target_user": rec.get("user"), "target_uid": None,
                 "effective_level": mod.sql_required_level(sql, rec.get("engine") or "mysql"),
-                "hard_allowed": True, "protected": orchestration.protected_operation(sql) or bool(context["connection"].get("transport_requires_human")), "sql": sql}
+                "hard_allowed": True, "protected": not context["ai_reviewable"], "sql": sql,
+                "protected_reason": "transport_requires_human" if transport_requires_human else "protected_operation"}
             gate = orchestration.review_gate("db", gate, review_context, mod, recheck)
         return gate
     except Exception:
@@ -3022,7 +3029,8 @@ def _raise_gate(gate):
     exc = DbbindError(code, gate.get("message") or "授权校验未通过",
                       gate.get("hint"), gate.get("exit_code", CODE_EXIT.get(code, EXIT_ERR)))
     exc.gate_error = True
-    exc.extra = {key: gate[key] for key in ("request_id", "expires_at", "busy", "started") if key in gate}
+    exc.extra = {key: gate[key] for key in ("request_id", "expires_at", "busy", "started",
+                                            "ai_review_reason", "ai_review_message") if key in gate}
     return exc
 
 

@@ -10,7 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'bindconsole'))
@@ -134,7 +134,7 @@ class CLIIntegrationTests(unittest.TestCase):
         def approve(tool,request_id,context,policy_module,**kw):
             self.assertEqual(context['operation'],'as_user'); self.assertTrue(context['hard_allowed']); self.assertFalse(context['protected'])
             self.assertEqual(context['resource']['alias'],'demo')
-            policy_module.approve(tool,request_id,decided_by='ai'); return {'decision':'approve'}
+            policy_module.approve(tool,request_id,decided_by='ai'); return {'decision':'approve', 'request_id':request_id}
         self.review.side_effect=approve
         with patch.object(bindkit_privilege,'execute_plan',return_value={'exit_code':0,'stdout':'ok','stderr':'','started':True,'authenticated':True,'error':None}):
             code,result=self.execute(as_user='root')
@@ -146,6 +146,39 @@ class CLIIntegrationTests(unittest.TestCase):
         with patch.object(bindkit_privilege,'execute_plan') as runner:
             code,result=self.execute(as_user='root')
         self.assertEqual(code,5); self.assertFalse(runner.called); self.assertEqual(len(self.policy.list_approvals('ssh')),1)
+
+    def test_waiting_ssh_single_command_uses_independent_reviewer_and_one_lease(self):
+        from test_ai import FakeProvider, FakeVault
+        controller = bindkit_ai.ReviewController(vault=FakeVault(), provider=FakeProvider())
+        controller.save_config({'mode': 'auto', 'model': 'synthetic', 'scopes': {'ssh': ['demo'], 'db': []}})
+        self.review.side_effect = controller.review
+        terminal = Mock(sid='worker-session')
+        args = types.SimpleNamespace(name='demo', as_user='root', timeout=5)
+        with self.policy.terminal_approval_request(waiting=True), patch.object(
+                bindkit_privilege, 'execute_plan', return_value={'exit_code': 0, 'stdout': 'ok', 'stderr': '',
+                'started': True, 'authenticated': True, 'error': None}) as execute:
+            result = self.ssh._execute_ssh(args, self.server, 'id', None, terminal=terminal)
+        self.assertEqual(result.get('exit_code'), 0, result)
+        self.assertEqual(execute.call_count, 1)
+        row, = self.policy.list_approvals('ssh')
+        self.assertEqual((row['decided_by'], row['status'], row['session_id']), ('ai', 'consumed', terminal.sid))
+
+    def test_manual_handoff_pins_ssh_request_and_exposes_only_a_fixed_reason(self):
+        from bindkit_console import ApprovalStore
+        self.review.return_value = {'decision': 'human', 'reason': 'untrusted-private-fixture'}
+        args = types.SimpleNamespace(name='demo', as_user='root', timeout=5)
+        terminal = Mock(sid='worker-session')
+        with self.policy.terminal_approval_request(waiting=True), patch.object(bindkit_privilege, 'execute_plan') as execute:
+            gate = self.ssh._execute_ssh(args, self.server, 'id', None, terminal=terminal)
+        self.review.assert_called_once()
+        execute.assert_not_called()
+        self.assertEqual(gate.get('ai_review_reason'), 'review_unavailable')
+        card = ApprovalStore.public(self.policy.get_approval('ssh', gate['request_id']), self.policy)
+        self.assertTrue(card['human_only'])
+        self.assertEqual(card['ai_review_message'], gate['ai_review_message'])
+        self.assertNotIn('untrusted-private-fixture', json.dumps([gate, card]))
+        with self.assertRaises(ValueError):
+            self.policy.approve('ssh', gate['request_id'], decided_by='ai')
     def test_unsupported_legacy_privilege_is_rejected_without_transport(self):
         state=self.ssh.load_state(); state['servers']['demo']['sudo_auth']='nopasswd'; self.ssh.save_state(state)
         code,result=self.execute('sudo -i')
@@ -207,6 +240,7 @@ class CLIIntegrationTests(unittest.TestCase):
         for command in ('cat /etc/sudoers', 'cat /etc/shadow', 'usermod -aG sudo alice', 'cat ~/.bindconsole/ai/config.json', 'cat ~/.ssh/authorized_keys', 'echo x > policy.json', "p''asswd lab", "printf x > /etc/sudo''ers", 'echo x > ~/.ssh/authorized_""keys', 'sh -c id', '$COMMAND id', 'tee /etc/sudo*', 'tee /etc/sudo{ers}', 'tee /etc/sudo?rs'):
             code,result=self.execute(command,as_user='root')
             self.assertEqual(code,6,command)
+            self.assertEqual(result['error'].get('ai_review_reason'), 'protected_operation')
         self.assertFalse(self.review.called)
     def test_missing_db_write_flag_never_consumes_existing_approval(self):
         self.policy.write_policy('db',{'version':1,'defaults':{'max_level':'ddl','approval':{'write':True}}})
@@ -220,18 +254,47 @@ class CLIIntegrationTests(unittest.TestCase):
         rec={'name':'dbdemo','engine':'mysql','host':'db.invalid','user':'app','port':3306,'database':'target','read_only':True,'via':'local'}
         changed=dict(rec,host='changed.invalid')
         def approve(tool,request_id,context,policy_module,**kw):
-            policy_module.approve(tool,request_id,decided_by='ai'); return {'decision':'approve'}
+            policy_module.approve(tool,request_id,decided_by='ai'); return {'decision':'approve', 'request_id':request_id}
         self.review.side_effect=approve
         gate=self.db._policy_gate_db(rec,'UPDATE things SET value=1',True,False,refresh_record=lambda:changed)
         self.assertEqual(gate['decision'],'deny'); self.assertEqual(gate['code'],'CONNECTION_CHANGED')
         self.assertEqual(self.policy.list_approvals('db')[0]['consumes_left'],1)
+
+    def test_manual_decision_during_waited_review_is_also_bound_to_the_original_request(self):
+        self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        rec = {'name': 'demo', 'engine': 'sqlite', 'database': 'main', 'read_only': True}
+        def human_decides(tool, request_id, context, policy_module, **kwargs):
+            policy_module.approve(tool, request_id, decided_by='web')
+            policy_module.write_policy(tool, {'defaults': {'max_level': 'write', 'approval': {'write': False}}})
+            return {'decision': 'human', 'reason': 'review_context_changed'}
+        self.review.side_effect = human_decides
+        with self.policy.terminal_approval_request(waiting=True):
+            gate = self.db._policy_gate_db(rec, 'UPDATE items SET n=1', True, False, session_id='test-session')
+        self.assertEqual(gate.get('code'), 'APPROVAL_CHANGED', gate)
+        self.assertEqual(self.policy.get_approval('db', gate['request_id'])['consumes_left'], 1)
+
+    def test_unmatched_independent_decision_cannot_release_the_waiting_gate(self):
+        from test_ai import FakeProvider, FakeVault
+        controller = bindkit_ai.ReviewController(vault=FakeVault(), provider=FakeProvider())
+        controller.save_config({'mode': 'auto', 'model': 'synthetic', 'scopes': {'ssh': [], 'db': ['demo']}})
+        self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        rec = {'name': 'demo', 'engine': 'sqlite', 'database': 'main', 'read_only': True}
+        def missing_receipt(*args, **kwargs):
+            result = controller.review(*args, **kwargs)
+            self.assertEqual(result.pop('request_id'), args[1])
+            return result
+        self.review.side_effect = missing_receipt
+        with self.policy.terminal_approval_request(waiting=True):
+            gate = self.db._policy_gate_db(rec, 'UPDATE items SET n=1', True, False, session_id='test-session')
+        self.assertEqual(gate.get('code'), 'APPROVAL_CHANGED', gate)
+        self.assertEqual(self.policy.get_approval('db', gate['request_id'])['consumes_left'], 1)
     def test_db_ssh_alias_change_during_review_invalidates_approval(self):
         self.policy.write_policy('db',{'version':1,'defaults':{'max_level':'ddl','approval':{'write':True}}})
         rec={'name':'dbdemo','engine':'mysql','host':'localhost','user':'app','port':3306,'database':'target','read_only':True,'via':'ssh','via_ssh':'demo'}
         def approve(tool,request_id,context,policy_module,**kw):
             policy_module.approve(tool,request_id,decided_by='ai')
             state=self.ssh.load_state(); state['servers']['demo']['host']='changed.invalid'; self.ssh.save_state(state)
-            return {'decision':'approve'}
+            return {'decision':'approve', 'request_id':request_id}
         self.review.side_effect=approve
         gate=self.db._policy_gate_db(rec,'UPDATE things SET value=1',True,False,refresh_record=lambda:rec)
         self.assertEqual(gate['decision'],'deny'); self.assertEqual(gate['code'],'CONNECTION_CHANGED')
@@ -242,6 +305,7 @@ class CLIIntegrationTests(unittest.TestCase):
         rec={'name':'dbdemo','engine':'mysql','host':'localhost','user':'app','port':3306,'database':'target','read_only':True,'via':'ssh','via_ssh':'demo'}
         gate=self.db._policy_gate_db(rec,'UPDATE things SET value=1',True,False)
         self.assertEqual(gate['decision'],'ask'); self.assertFalse(self.review.called)
+        self.assertEqual(gate.get('ai_review_reason'), 'transport_requires_human')
     def test_db_ai_review_obeys_write_flags_and_binding(self):
         self.policy.write_policy('db',{'version':1,'defaults':{'max_level':'ddl','approval':{'write':True,'ddl':True}}})
         rec={'name':'dbdemo','engine':'mysql','host':'db.invalid','user':'app','port':3306,'database':'target','read_only':True,'via':'local'}
@@ -250,7 +314,7 @@ class CLIIntegrationTests(unittest.TestCase):
         self.assertFalse(self.review.called); self.assertFalse(self.policy.list_approvals('db'))
         def approve(tool,request_id,context,policy_module,**kw):
             self.assertEqual(context['resource']['database'],'target'); self.assertEqual(context['operation'],'export'); self.assertEqual(context['effective_level'],'write')
-            policy_module.approve(tool,request_id,decided_by='ai'); return {'decision':'approve'}
+            policy_module.approve(tool,request_id,decided_by='ai'); return {'decision':'approve', 'request_id':request_id}
         self.review.side_effect=approve
         gate=self.db._policy_gate_db(rec,'UPDATE things SET value=1',True,False,operation='export')
         self.assertEqual(gate['decision'],'allow'); self.assertEqual(self.review.call_count,1)

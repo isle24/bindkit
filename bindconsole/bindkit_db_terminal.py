@@ -159,15 +159,29 @@ class DatabaseTerminal:
         db = self.db
         try:
             cfg, rec, policy, scope = self.load(need_policy=action == 'query')
+            operator = policy and policy.operator_owner()
+            requester = 'web' if self.mode == 'web' or operator else 'ai'
+            checking_browser = operator or action == 'check_operator_target'
+            if self.mode == 'agent' and (checking_browser or payload.get('challenge')):
+                challenge, proof = payload.get('challenge'), payload.get('connection_proof')
+                # SQLite always opens main on the alias's file. The browser proves its
+                # configured record, even when the CLI explicitly spelled --database main.
+                bound = rec
+                if checking_browser and rec['engine'] == 'sqlite' and self.options.get('database') == 'main':
+                    bound = cfg['entries'][self.alias]
+                if (not isinstance(challenge, str) or not re.fullmatch(r'(?:[0-9a-f]{32}){1,2}', challenge)
+                        or not isinstance(proof, str) or not re.fullmatch(r'[0-9a-f]{64}', proof)
+                        or not hmac.compare_digest(proof, connection_proof(bound, challenge))):
+                    if not checking_browser:
+                        self.close()
+                    db.die('CONNECTION_CHANGED', '当前调用方与原会话的数据库配置不同，请重新核对连接。')
+            if action == 'check_operator_target':
+                return {}
             if action == 'open':
                 self.connect(rec, db.DEFAULT_TIMEOUT)
                 return {}
             if action != 'query':
                 db.die('USAGE', '数据库终端只接受 SQL 查询。')
-            if self.mode == 'agent' and payload.get('challenge') and not hmac.compare_digest(
-                    payload['connection_proof'], connection_proof(rec, payload['challenge'])):
-                self.close()
-                db.die('CONNECTION_CHANGED', '调用方当前的连接配置与会话不同。原会话已关闭，请重新执行。')
             sql = payload['sql']
             visible = policy.redact_sql(sql)
             flag = ' --unsafe' if payload.get('unsafe') else ' --write' if payload.get('write') else ''
@@ -181,7 +195,7 @@ class DatabaseTerminal:
                 db.die('USAGE', 'limit 必须是非负整数，timeout 必须是正整数。')
             # Reject known out-of-scope targets before establishing a network connection.
             # The browser's explicit read/DML/DDL selection is a ceiling for this submission.
-            guarded = dict(rec, read_only=True) if self.mode == 'web' else rec
+            guarded = dict(rec, read_only=True) if requester == 'web' else rec
             if self.client is None:
                 db.guard_sql(guarded, sql, write_ok=write, unsafe=unsafe)
                 if scope:
@@ -189,13 +203,12 @@ class DatabaseTerminal:
                     required = policy.sql_required_level(sql, rec['engine'])
                     if policy.LEVEL_RANK[required] > policy.LEVEL_RANK[scope['max_level']]:
                         gate = policy.gate_db(self.alias, sql, rec['engine'], default, write, unsafe,
-                                              requester='web' if self.mode == 'web' else 'ai')
+                                              requester=requester)
                         raise db._raise_gate(gate)
                     allowed, reason, hint, _ = policy._check_db_whitelist(
                         self.alias, sql, rec['engine'], default, scope, required)
                     if not allowed:
-                        policy.audit('db', 'web' if self.mode == 'web' else 'ai', self.alias,
-                                     'exec', 'deny', target=sql, note=reason)
+                        policy.audit('db', requester, self.alias, 'exec', 'deny', target=sql, note=reason)
                         db.die('AUTHZ_DENIED', reason, hint)
             self.connect(rec, timeout)
             effective = dict(guarded, database=self.database)
@@ -204,7 +217,7 @@ class DatabaseTerminal:
                 _, current, _, _ = self.load()
                 return dict(current, database=self.database)
             warnings = db.authorize_exec(effective, sql, write, unsafe, refresh,
-                session_id=self.options['session_id'], requester='web' if self.mode == 'web' else 'ai')
+                session_id=self.options['session_id'], requester=requester)
             read_only = (guarded['read_only'] and not write) or bool(scope and scope['max_level'] == 'read')
             before = time.monotonic()
             columns, rows, affected = self.client.query(body, kw, limit, timeout, read_only, scope)

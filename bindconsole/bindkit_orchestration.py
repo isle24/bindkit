@@ -74,28 +74,39 @@ def protected_operation(command):
 
 def review_gate(tool, gate, context, policy_module, recheck, reviewer=None):
     """AI cannot itself grant execution: only a fresh deterministic gate can."""
-    if not gate or gate.get('decision') != 'ask' or gate.get('busy') or gate.get('human_only') or context.get('hard_allowed') is not True or context.get('protected') is not False:
+    if not gate or gate.get('decision') != 'ask' or gate.get('busy'):
         return gate
+    if context.get('protected') is not False:
+        return policy_module.defer_ai_review(tool, gate, context.get('protected_reason') or 'protected_operation')
+    if gate.get('human_only'):
+        return gate
+    if context.get('hard_allowed') is not True:
+        return policy_module.defer_ai_review(tool, gate, 'review_ineligible')
     try:
         request_id = gate.get('request_id')
         approval = policy_module.get_approval(tool, request_id)
-        if not approval or approval.get('status') != 'pending': return gate
         revision = policy_module.policy_revision(tool)
-        if context.get('policy_revision') != revision: return gate
+        if not approval or approval.get('status') != 'pending' or context.get('policy_revision') != revision:
+            return policy_module.defer_ai_review(tool, gate, 'review_context_changed')
         supplied = dict(context, fingerprint=approval['fingerprint'])
         if reviewer is None:
             from bindkit_ai import review_and_decide
             reviewer = review_and_decide
-        reviewer(tool, request_id, supplied, policy_module, timeout=20)
-        current = policy_module.get_approval(tool, request_id)
-        if not current: return gate
+        result = reviewer(tool, request_id, supplied, policy_module, timeout=20)
+        if not isinstance(result, dict):
+            result = {}
+        current = policy_module.get_approval(tool, request_id) or {}
         if current.get('status') in ('rejected', 'denied'):
             return {'decision': 'deny', 'code': 'AUTHZ_DENIED', 'message': '该请求已被拒绝，请由人工检查后再决定下一步。',
                     'request_id': request_id, 'hint': '审批拒绝不会自动重试或新建替代审批。'}
         if current.get('status') == 'approved':
-            return recheck()
+            decider = current.get('decided_by')
+            if decider == 'web' or (decider == 'ai' and result.get('decision') == 'approve'
+                                    and result.get('request_id') == request_id):
+                return policy_module.recheck_reviewed_approval(request_id, recheck, decided_by_ai=decider == 'ai')
+            return {'decision': 'deny', 'code': 'APPROVAL_CHANGED', 'request_id': request_id, 'exit_code': 1,
+                    'message': '无法核对本次独立审核的决定，原操作未执行，请检查审批记录。'}
+        reason = result.get('reason') if result.get('decision') == 'human' else 'review_unavailable'
     except Exception:
-        # Missing optional SDK, locked keychain, worker outage and malformed output
-        # preserve the existing human approval request without exposing diagnostics.
-        return gate
-    return gate
+        reason = 'review_unavailable'
+    return policy_module.defer_ai_review(tool, gate, reason)

@@ -80,8 +80,11 @@ def redacted_context(context):
     # Do not serialize arbitrary caller fields, executor transcripts or credentials.
     result = {key: context.get(key) for key in ('fingerprint', 'policy_revision', 'operation',
               'target_user', 'target_uid', 'effective_level', 'hard_allowed', 'protected')}
-    for key in ('command', 'sql'):
-        if key in context: result[key] = _redact(context[key])
+    if 'command' in context:
+        result['command'] = _redact(context['command'])
+    if 'sql' in context:
+        from bindkit_policy import redact_sql
+        result['sql'] = _redact(redact_sql(context['sql']))
     resource = context.get('resource', {})
     result['resource'] = {key: _redact(resource[key]) for key in
                           ('alias', 'host', 'port', 'user', 'engine', 'database') if key in resource}
@@ -191,21 +194,30 @@ class ReviewController:
     def test_connection(self):
         try: return self.provider(self._config()).test_connection(10)
         except Exception: return {'connected': False, 'error': 'model_provider_unavailable', 'message': 'Check the integration runtime, keychain credential and provider settings.'}
-    def _eligible(self, tool, context, config):
-        return (config['mode'] in ('auto', 'suggest') and tool in ('ssh', 'db')
-                and context.get('resource', {}).get('alias') in config['scopes'].get(tool, [])
-                and context.get('hard_allowed') is True and context.get('protected') is False
-                and context.get('operation') in ('exec', 'export', 'sudo', 'as_user')
-                and isinstance(context.get('fingerprint'), str) and bool(context['fingerprint']))
+    def _ineligible_reason(self, tool, context, config):
+        if config['mode'] == 'off':
+            return 'review_disabled'
+        if (config['mode'] not in ('auto', 'suggest') or tool not in ('ssh', 'db')
+                or context.get('hard_allowed') is not True or context.get('protected') is not False
+                or context.get('operation') not in ('exec', 'export', 'sudo', 'as_user')
+                or not isinstance(context.get('fingerprint'), str) or not context['fingerprint']):
+            return 'review_ineligible'
+        aliases = config['scopes'].get(tool)
+        if not isinstance(aliases, list) or context.get('resource', {}).get('alias') not in aliases:
+            return 'alias_out_of_scope'
+        return None
     def review(self, tool, request_id, context, policy_module, timeout=20, guard=None):
         try:
             config = self._config()
-            if not self._eligible(tool, context, config): return _human('review_ineligible')
+            reason = self._ineligible_reason(tool, context, config)
+            if reason: return _human(reason)
             payload = redacted_context(context)
             revision = policy_revision(policy_module, tool)
             approval = policy_module.get_approval(tool, request_id)
             if revision != context.get('policy_revision') or not approval or approval.get('status') != 'pending' or approval.get('fingerprint') != context['fingerprint'] or approval.get('alias') != context['resource']['alias']:
                 return _human('review_context_changed')
+            if approval.get('human_only') or approval.get('action') in ('sudo_batch', 'terminal_open'):
+                return _human('human_only')
             snapshot = _canonical(approval)
             timeout = max(.01, min(60, float(timeout)))
             result_queue = queue.Queue(maxsize=1)
@@ -380,7 +392,8 @@ def review_and_decide(tool, request_id, context, policy_module, timeout=20, home
     """Queue independently of the browser and await a bounded result for CLI reuse."""
     controller = ReviewController(home, console_home=console_home)
     try:
-        if not controller._eligible(tool, context, controller._config()): return _human('review_ineligible')
+        reason = controller._ineligible_reason(tool, context, controller._config())
+        if reason: return _human(reason)
         if policy_revision(policy_module, tool) != context.get('policy_revision'): return _human('review_context_changed')
         job = controller.enqueue(tool, request_id, context, lifetime=min(120, max(1, timeout + 5)))
         if not controller.service_start().get('running'): return _human('review_worker_unavailable')

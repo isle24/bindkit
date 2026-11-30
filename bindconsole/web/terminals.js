@@ -179,7 +179,7 @@
     return refresh();
   }
 
-  function terminalApprovals(path, getSession, ssh, live, refreshSession, setSqlResuming) {
+  function terminalApprovals(path, getSession, ssh, live, refreshSession, setSqlResuming, chooseControl) {
     const list = UI.el('div', { 'class': 'approval-list' });
     const panel = UI.el('div', { 'class': 'terminal-review-panel', hidden: true }, [
       UI.el('div', { 'class': 'terminal-review-heading' }, [UI.el('h3', { text: '会话审批' }), approvalLink()]), list
@@ -191,18 +191,20 @@
 
     function canResume(approval) {
       const session = getSession();
-      return approval.raw.can_resume === true && session.mode === 'web' &&
-        (ssh ? session.state === 'pending' && approval.action === 'terminal_open' :
+      if (approval.raw.can_resume !== true || session.state === 'closed') return false;
+      if (session.mode === 'agent') return session.control_state === 'mine' && session.control_expires_at > Date.now() / 1000 && approval.requester === 'web';
+      return session.mode === 'web' && (ssh ? session.state === 'pending' && approval.action === 'terminal_open' :
           session.writable === true && session.state === 'open' && !!approval.scope &&
           typeof approval.scope.write === 'boolean' && typeof approval.scope.unsafe === 'boolean');
     }
-    function authorHint() {
+    function authorHint(approval) {
+      if (getSession().mode === 'agent' && approval.requester === 'web') return '请由发起操作的网页登录在接管期间执行。';
       if (getSession().mode === 'agent') return '仍在等待的原调用会继续。若调用已退出，请由原 Agent 重试相同操作。';
       return ssh ? '请由发起人在原网页登录中连接已批准的终端。' : '请由发起人在原终端按原权限重新提交原 SQL。';
     }
     const expired = approval => Date.parse(approval.expiresAt) <= Date.now();
 
-    async function decide(approval, action, resume = false) {
+    async function decide(approval, action, resume = false, minutes = 0) {
       if (!live() || deciding || !records.includes(approval) || uncertain.has(approval.id)) return;
       if (expired(approval)) {
         UI.clear(feedback);
@@ -210,26 +212,52 @@
         await refresh(); return;
       }
       if (getSession().state === 'closed') { await refresh(); return; }
-      if ((resume || action === 'open') && !canResume(approval)) { await refresh(); return; }
+      if ((resume || action === 'open' || action === 'resume') && !canResume(approval)) { await refresh(); return; }
       deciding = true;
       generation++;
-      if (resume && !ssh) setSqlResuming(true);
+      const locksEditor = (resume || action === 'resume') && (!ssh || getSession().mode === 'agent');
+      if (locksEditor) setSqlResuming(true);
       list.querySelectorAll('button').forEach(btn => { btn.disabled = true; });
       UI.clear(feedback);
       feedback.appendChild(UI.el('p', { text: '正在处理审批单 ' + approval.id + '…' }));
+      const takeAgentInput = minutes > 0 && !resume && approval.requester === 'ai';
+      let heldBeforeApproval = false;
       try {
+        if (takeAgentInput) {
+          try {
+            await net.post(path + '/control', {action: 'take', minutes, approval_mode: 'manual'});
+            heldBeforeApproval = true;
+          } catch (error) {
+            if (live()) {
+              UI.clear(feedback);
+              feedback.appendChild(UI.errorBanner({message: '接管未确认，本次审批决定尚未提交。' + error.message}));
+            }
+            return;
+          }
+          if (!live()) return;
+        }
         const response = action === 'open'
           ? await net.post(path + '/open', { request_id: approval.id })
           : await net.post(path + '/approvals/' + encodeURIComponent(approval.id) + '/' + action, action === 'approve' ? { resume } : {});
         if (!live()) return;
         const record = response && response.approval;
-        if (!record || record.id !== approval.id || typeof response.resumed !== 'boolean' || (action === 'open' && !response.resumed) ||
+        if (!record || record.id !== approval.id || typeof response.resumed !== 'boolean' || (['open','resume'].includes(action) && !response.resumed) ||
             (action === 'reject' ? record.status !== 'denied' : !['approved', 'consumed'].includes(record.status))) {
           throw new Error('没有收到这张审批单的处理结果。');
         }
         let message = '已拒绝。';
         if (action !== 'reject') {
-          message = '已批准。' + (response.resumed ? (ssh ? '原 SSH 终端已连接。' : '原 SQL 已执行，请查看终端输出。') : authorHint());
+          message = '已批准。' + (response.resumed ? (approval.action === 'terminal_open' ? '原 SSH 终端已连接。' :
+            (ssh ? '原命令已执行，请查看终端输出。' : '原 SQL 已执行，请查看终端输出。')) : authorHint(approval));
+        }
+        if (heldBeforeApproval) {
+          message = '已批准一次，并开启 ' + minutes + ' 分钟手动免审。交还后，仍在等待的原调用会继续。已退出的调用需由原 Agent 重试。';
+        } else if (minutes && response.resumed) {
+          try {
+            await net.post(path + '/control', {action:'take', minutes, approval_mode:'manual'});
+            message += '已开启 ' + minutes + ' 分钟手动免审。';
+          } catch (error) { message += '限时授权未确认，请核对当前控制状态。' + (error.message || ''); }
+          if (!live()) return;
         }
         UI.clear(feedback);
         feedback.appendChild(UI.el('p', { text: '审批单 ' + approval.id + ' ' + message }));
@@ -237,7 +265,7 @@
         if (!live()) return;
         const unknown = !error.status || error.status >= 500 || error.code === 'EXECUTION_STATE_UNKNOWN';
         if (unknown) uncertain.add(approval.id);
-        const prefix = error.approval_status === 'approved' ? '已批准。' : '';
+        const prefix = (heldBeforeApproval ? '限时接管已生效。' : '') + (error.approval_status === 'approved' ? '已批准。' : '');
         const outcome = unknown ? (prefix ? '原操作结果未确认。' : '处理结果未确认。') : '操作未完成。';
         UI.clear(feedback);
         feedback.appendChild(UI.errorBanner({ code: error.code, message: '审批单 ' + approval.id + ' ' + prefix + outcome + error.message,
@@ -246,7 +274,7 @@
       } finally {
         deciding = false;
         if (live()) {
-          if (resume && !ssh) setSqlResuming(false);
+          if (locksEditor) setSqlResuming(false);
           records = []; snapshot = null;
           await Promise.all([refresh(), refreshSession()]);
         }
@@ -262,10 +290,21 @@
       let hint = '';
       if (!uncertain.has(approval.id)) {
         if (complete) {
-          const label = approved ? '连接已批准的原终端' : (resume ? (ssh ? '批准并连接' : '批准并执行') : '批准一次');
+          const opening = approval.action === 'terminal_open';
+          const label = approved ? (opening ? '连接已批准的原终端' : '执行已批准的原操作') : (resume ? (opening ? '批准并连接' : '批准并执行') : '批准一次');
           actions.appendChild(UI.button({ label, variant: 'primary', small: true, testid: 'terminal-approve-' + approval.id,
-            onClick: () => decide(approval, approved ? 'open' : 'approve', !approved && resume) }));
-          if (!resume) hint = authorHint();
+            onClick: () => decide(approval, approved ? (opening ? 'open' : 'resume') : 'approve', !approved && resume) }));
+          if (!approved && ['available', 'mine'].includes(getSession().control_state) && getSession().control_mode !== 'manual') {
+            if (resume) {
+              actions.appendChild(UI.button({ label: '批准并限时手动免审…', small: true, onClick: () =>
+                chooseControl(true, minutes => decide(approval, 'approve', true, minutes)) }));
+            } else if (getSession().mode === 'agent' && approval.requester === 'ai') {
+              actions.appendChild(UI.button({ label: '限时接管并批准一次…', small: true, onClick: () =>
+                chooseControl(true, minutes => decide(approval, 'approve', false, minutes),
+                  '先接管输入，再批准这条 Agent 申请一次。交还后仍在等待的原调用会继续。') }));
+            }
+          }
+          if (!resume) hint = authorHint(approval);
           else if (!ssh) hint = '按申请时的权限执行原 SQL。';
         } else if (!approval.scope && !['terminal_open', 'sudo_batch'].includes(approval.action)) hint = '授权目标不完整，请核对审批记录。';
         if (!approved) actions.appendChild(UI.button({ label: '拒绝', variant: 'danger', small: true,
@@ -287,8 +326,9 @@
         const data = await net.get(path + '/approvals');
         if (!live() || version !== generation) return records;
         const next = data.approvals.map(BC.approvals.normalize).filter(approval => !expired(approval) &&
-          (approval.status === 'pending' || (ssh && approval.status === 'approved' && canResume(approval))));
-        const signature = JSON.stringify([next.map(approval => approval.raw), getSession().state, getSession().writable]);
+          (approval.status === 'pending' || (approval.status === 'approved' && canResume(approval))));
+        const signature = JSON.stringify([next.map(approval => approval.raw), getSession().state,
+          getSession().writable, getSession().control_state, getSession().control_mode]);
         if (signature !== snapshot) {
           records = next; snapshot = signature; panel.hidden = !records.length;
           UI.clear(list); records.forEach(render);
@@ -313,7 +353,9 @@
     const access = UI.el('span');
     const end = UI.button({ label: '结束会话', small: true, testid: 'terminal-close' });
     const save = UI.button({ label: '保存完整记录', small: true, testid: 'terminal-download' });
-    const approvals = terminalApprovals(path, () => session, ssh, live, refreshList, busy => editor.setResuming(busy));
+    const control = UI.button({ label: '接管输入', small: true, testid: 'terminal-control' });
+    const approvals = terminalApprovals(path, () => session, ssh, live, refreshList,
+      busy => { if (editor) editor.setResuming(busy); }, chooseControl);
     const messages = UI.el('div', { role: 'status' });
     const streamMessage = UI.el('div', { role: 'status' });
     const host = UI.el('div', { 'class': 'terminal-emulator' });
@@ -323,11 +365,13 @@
     const header = UI.el('div', { 'class': 'terminal-heading' }, [
       UI.el('div', {}, [UI.el('h2', { 'class': 'terminal-title', text: session.alias }),
         UI.el('div', { 'class': 'terminal-info' }, [state, access, UI.el('time', { text: createdTime(session) })])]),
-      UI.el('div', { 'class': 'terminal-tools' }, [save, end])
+      UI.el('div', { 'class': 'terminal-tools' }, [control, save, end])
     ]);
     UI.clear(detail);
     detail.append(header, approvals.el, messages, streamMessage);
-    const editor = ssh ? null : sqlEditor(detail, path, messages, live, approvals.refresh);
+    const agentSession = session.mode === 'agent';
+    const editor = ssh && !agentSession ? null : commandEditor(detail, path + (agentSession ? '/operator' : '/query'),
+      messages, live, approvals.refresh, ssh);
     detail.append(frame, UI.el('div', { 'class': 'terminal-foot' }, [help, size]));
 
     const term = new window.Terminal({ cols: session.cols || 80, rows: session.rows || 24,
@@ -357,6 +401,50 @@
     let remoteRows = term.rows;
     const queue = [];
     const utf8 = new TextEncoder();
+    let changingControl = false;
+
+    function chooseControl(grantOnly, submit, explanation) {
+      if (!live() || changingControl) return;
+      const minutes = UI.textInput({ type: 'number', min: 1, max: 60, step: 1, value: '15', testid: 'control-minutes' });
+      const mode = UI.selectInput({ value: grantOnly ? 'manual' : 'policy', testid: 'control-approval-mode', options: [
+        {value:'policy', label:'按当前策略审批'}, {value:'manual', label:'限时手动免审'}] });
+      const error = UI.el('div', {role:'status'});
+      const fields = [UI.field('时长（分钟）', minutes)];
+      if (!grantOnly) fields.push(UI.field('手动操作权限', mode));
+      if (explanation) fields.push(UI.el('p', {class:'field-help', text:explanation}));
+      fields.push(UI.el('p', {class:'field-help', text: '手动免审仅对你在这个连接输入的操作生效。' +
+        (agentSession ? '接管期间，Agent 暂停提交。' : (ssh ? '到期或提前结束授权会关闭该 SSH 连接。' : '到期后恢复逐条审批。'))}), error);
+      const confirm = UI.button({ label: grantOnly ? '确认限时授权' : '确认接管', variant:'primary', testid:'control-confirm' });
+      const cancel = UI.button({label:'取消'});
+      const modal = UI.openModal({title:grantOnly ? '限时手动免审' : '接管当前会话', subtitle:session.alias, narrow:true,
+        body:fields, footer:[cancel, confirm]});
+      cancel.addEventListener('click', modal.close);
+      BC.app.registerCleanup(modal.close);
+      confirm.addEventListener('click', async () => {
+        const duration = Number(minutes.value);
+        if (!Number.isInteger(duration) || duration < 1 || duration > 60) { error.textContent = '请输入 1 至 60 的整数分钟。'; return; }
+        if (confirm.disabled || !live()) return;
+        confirm.disabled = true; modal.close();
+        await submit(duration, grantOnly ? 'manual' : mode.value);
+      });
+    }
+
+    async function updateControl(body) {
+      if (!live() || changingControl) return;
+      changingControl = true; control.disabled = true; UI.clear(messages);
+      try { await net.post(path + '/control', body); }
+      catch (error) { if (live()) showError(messages, error); }
+      finally {
+        changingControl = false;
+        if (live()) { await refreshList(); sync(); }
+      }
+    }
+    control.addEventListener('click', () => {
+      if (!live() || control.disabled || control.hidden) return;
+      if (session.control_state === 'mine') return updateControl({action:'release'});
+      if (session.control_state === 'available') chooseControl(!agentSession,
+        (minutes, approval_mode) => updateControl({action:'take', minutes, approval_mode}));
+    });
 
     function sync() {
       const canType = ssh && owned() && ready && !paused;
@@ -364,14 +452,20 @@
       term.options.cursorBlink = canType;
       state.className = 'terminal-state state-' + session.state;
       state.textContent = stateLabels[session.state];
-      access.textContent = session.mode === 'agent' ? 'Agent · 只读' : (owned() || session.state === 'pending' ? '手动会话' : '手动 · 只读');
+      const held = session.control_state === 'mine' && session.control_expires_at > Date.now() / 1000 && session.state !== 'closed';
+      access.textContent = agentSession ? 'Agent · 只读' : (owned() || session.state === 'pending' ? '手动会话' : '手动 · 只读');
+      if (held) access.textContent = (session.control_mode === 'manual' ? '手动免审至 ' : '已接管至 ') + new Date(session.control_expires_at * 1000).toLocaleTimeString();
+      if (session.control_state === 'other') access.textContent = '其他登录正在操作';
+      control.hidden = !['available','mine'].includes(session.control_state) || session.state === 'closed' || (!agentSession && !owned());
+      control.disabled = changingControl || (session.control_state === 'mine' && !held);
+      control.textContent = held ? (agentSession ? '交还给 Agent' : '结束限时授权') : (agentSession ? '接管输入' : '限时手动免审');
       end.hidden = !owned();
       save.hidden = session.state !== 'closed';
       if (session.state === 'closed') approvals.refresh();
       help.textContent = session.state === 'closed' ? '历史记录' : (session.state === 'pending' ? '会话尚未就绪' :
         (canType ? '可输入命令 · Ctrl+C 中断' : (owned() && ssh && !ready ? '正在同步终端…' : '可选择并复制输出')));
       host.classList.toggle('terminal-fixed-grid', ssh && !owned());
-      if (editor) editor.el.hidden = !owned();
+      if (editor) editor.el.hidden = !owned() && !(agentSession && held);
     }
     async function sendResize() {
       if (resizing) return;
@@ -524,7 +618,8 @@
       refreshApprovals: approvals.refresh,
       update(next) {
         if (session.state === 'closed') next.state = 'closed';
-        const changed = session.state !== next.state || session.writable !== next.writable;
+        const changed = session.state !== next.state || session.writable !== next.writable || session.control_state !== next.control_state ||
+          session.control_mode !== next.control_mode || session.control_expires_at !== next.control_expires_at;
         session = next;
         if (changed) { sync(); fitScreen(); }
       },
@@ -536,28 +631,29 @@
     };
   }
 
-  function sqlEditor(detail, path, messages, live, refreshApprovals) {
-    const sql = UI.textareaInput({ rows: 3, testid: 'terminal-sql', placeholder: 'SELECT …' });
-    const level = UI.selectInput({ testid: 'terminal-sql-level', value: 'read', options: [
+  function commandEditor(detail, endpoint, messages, live, refreshApprovals, ssh) {
+    const sql = UI.textareaInput({ rows: ssh ? 2 : 3, testid: ssh ? 'terminal-command' : 'terminal-sql', placeholder: ssh ? '输入命令' : 'SELECT …' });
+    const level = ssh ? null : UI.selectInput({ testid: 'terminal-sql-level', value: 'read', options: [
       { value: 'read', label: '只读' }, { value: 'write', label: '允许写入' }, { value: 'ddl', label: '允许 DDL' }
     ] });
-    level.setAttribute('aria-label', '本次 SQL 权限');
-    const run = UI.button({ label: '执行 SQL', variant: 'primary', disabled: true, testid: 'terminal-run' });
-    const editor = UI.el('div', { 'class': 'terminal-editor' }, [UI.field('SQL 语句', sql),
-      UI.el('div', { 'class': 'terminal-editor-actions' }, [UI.el('span', { 'class': 'field-help', text: '每次一条语句 · Ctrl / ⌘ + Enter 执行' }), level, run])]);
+    if (level) level.setAttribute('aria-label', '本次 SQL 权限');
+    const label = ssh ? '执行命令' : '执行 SQL';
+    const run = UI.button({ label, variant: 'primary', disabled: true, testid: 'terminal-run' });
+    const editor = UI.el('div', { 'class': 'terminal-editor' }, [UI.field(ssh ? 'SSH 命令' : 'SQL 语句', sql),
+      UI.el('div', { 'class': 'terminal-editor-actions' }, [UI.el('span', { 'class': 'field-help', text: (ssh ? '整条命令提交' : '每次一条语句') + ' · Ctrl / ⌘ + Enter 执行' }), level, run])]);
     detail.appendChild(editor);
     let resuming = false;
     function syncRun() {
       run.disabled = sql.readOnly || resuming || !sql.value.trim();
-      run.textContent = resuming ? '原 SQL 执行中…' : (sql.readOnly ? '执行中…' : '执行 SQL');
+      run.textContent = resuming ? '原操作执行中…' : (sql.readOnly ? '执行中…' : label);
     }
     async function execute() {
       if (!live() || editor.hidden || run.disabled || !sql.value.trim()) return;
-      sql.readOnly = true; level.disabled = true; syncRun();
+      sql.readOnly = true; if (level) level.disabled = true; syncRun();
       UI.clear(messages);
       try {
-        await net.post(path + '/query', { sql: sql.value, write: level.value !== 'read', unsafe: level.value === 'ddl' });
-        level.value = 'read';
+        await net.post(endpoint, ssh ? {command:sql.value} : { sql: sql.value, write: level.value !== 'read', unsafe: level.value === 'ddl' });
+        if (level) level.value = 'read';
       } catch (error) {
         if (!live()) return;
         if (error.code === 'APPROVAL_REQUIRED' && error.request_id) {
@@ -566,7 +662,7 @@
         }
         showError(messages, error);
       }
-      finally { level.disabled = false; sql.readOnly = false; syncRun(); }
+      finally { if (level) level.disabled = false; sql.readOnly = false; syncRun(); }
     }
     run.addEventListener('click', execute);
     sql.addEventListener('input', syncRun);

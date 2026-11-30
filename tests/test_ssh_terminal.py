@@ -23,6 +23,7 @@ import unittest
 from unittest.mock import patch
 
 from test_password_transport import IsolatedHome, ROOT, paramiko
+from bindkit_sessions import SessionError
 
 
 class SSHTerminalTests(IsolatedHome):
@@ -79,6 +80,80 @@ class SSHTerminalTests(IsolatedHome):
 
     def execute(self, terminal, command, **payload):
         return terminal.handle('exec', dict(command=command, timeout=5, **payload))
+
+    def test_literal_http_read_in_verified_ordinary_shell(self):
+        terminal = self.terminal()
+        terminal.handle('open', {})
+        terminal.login_uid, terminal.persistent_shell = 1001, True
+        with patch.object(terminal, 'run_shell', return_value=(0, 'fixture response', '')) as run:
+            for command in ('pwd', 'id', 'uptime'):
+                self.assertEqual(self.execute(terminal, command)['exit_code'], 0)
+                self.assertEqual(run.call_args.args[0], command)
+            url = 'https://fixture.invalid/sudo/status'
+            cases = (
+                ('curl ' + url, [], url),
+                ("curl -fsSI 'http://fixture.invalid:8080/sudo/status'",
+                 ['-fsSI'], 'http://fixture.invalid:8080/sudo/status'),
+                ('curl -X GET ' + url, [], url),
+                ('curl -s --request GET --fail ' + url, ['-s', '--fail'], url),
+                ('curl -X HEAD ' + url, ['--head'], url),
+                ('curl --request HEAD -S ' + url, ['-S', '--head'], url),
+                ('curl -I -X HEAD ' + url, ['-I'], url),
+            )
+            for command, options, url in cases:
+                with self.subTest(command=command):
+                    result = self.execute(terminal, command)
+                    self.assertEqual((result['command'], result['stdout']), (command, 'fixture response'))
+                    self.assertEqual(shlex.split(run.call_args.args[0]), [
+                        '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'curl', '-q', *options, '--', url])
+        self.assertEqual(self.policy.list_approvals('ssh'), [])
+
+    def test_literal_http_read_never_exempts_root_or_an_explicit_switch(self):
+        terminal = self.terminal()
+        terminal.handle('open', {})
+        command = 'curl https://fixture.invalid/sudo/status'
+        with patch.object(terminal, 'run_shell') as run, \
+                patch.object(self.ssh, '_run_connection', return_value=(0, '0\n', '')):
+            for uid, persistent, options in ((0, False, {}), (1001, True, {'as_user': 'root'})):
+                with self.subTest(uid=uid):
+                    terminal.login_uid, terminal.persistent_shell = uid, persistent
+                    with self.assertRaises(SessionError) as blocked:
+                        self.execute(terminal, command, **options)
+                    self.assertIn(blocked.exception.code, ('APPROVAL_REQUIRED', 'UNSUPPORTED_PRIVILEGE'))
+            run.assert_not_called()
+
+    def test_only_a_single_literal_http_read_qualifies(self):
+        self.policy.write_policy('ssh', {'version': 1, 'defaults': {'sudo': 'deny'}})
+        terminal = self.terminal()
+        terminal.handle('open', {})
+        terminal.login_uid, terminal.persistent_shell = 1001, True
+        url = 'https://fixture.invalid/sudo/status'
+        commands = (
+            'sudo curl ' + url, 'curl ' + url + ' | cat', 'curl ' + url + '; id',
+            'curl ' + url + ' > response', 'curl ' + url + '/$(id)', 'curl ' + url + '\nwhoami',
+            'curl ' + url + '?v=1&id=2', "curl '" + url + "?token=fixture'", 'curl ' + url + '/{1,2}',
+            'curl ' + url + ' ' + url, 'curl ' + url + '/passwords', 'curl ' + url + '/%61',
+            'curl ' + url + '/../next',
+            'curl --data sample ' + url, 'curl -T sample ' + url, 'curl -o sample ' + url,
+            'curl --proxy http://proxy.invalid ' + url, 'curl -u sample ' + url,
+            'curl -K sample ' + url, 'curl -L ' + url, 'curl file:///sudo/status',
+            'curl https://sample:sample@fixture.invalid/sudo/status',
+            'curl -X POST ' + url, 'curl --request OPTIONS ' + url,
+            'curl -fsSI -X GET ' + url, 'curl --request GET --head ' + url,
+            'curl -X GET --request HEAD ' + url, 'curl --request GET -X GET ' + url,
+            'curl -X GET --data sample ' + url, 'curl -XGET ' + url, 'curl --request=HEAD ' + url,
+        )
+        with patch.object(terminal, 'run_shell', return_value=(0, '', '')) as run, \
+                patch.object(self.ssh, '_run_connection', return_value=(0, '0\n', '')):
+            for command in commands:
+                with self.subTest(command=command):
+                    with self.assertRaises(SessionError) as blocked:
+                        self.execute(terminal, command)
+                    self.assertIn(blocked.exception.code, ('SUDO_DENIED', 'UNSUPPORTED_PRIVILEGE'))
+            with self.assertRaises(SessionError) as blocked:
+                self.execute(terminal, 'curl ' + url, stdin=base64.b64encode(b'fixture').decode())
+            self.assertIn(blocked.exception.code, ('SUDO_DENIED', 'UNSUPPORTED_PRIVILEGE'))
+            run.assert_not_called()
 
     def test_real_ordinary_shell_retains_cwd_environment_and_distinct_streams(self):
         terminal = self.terminal()
@@ -293,6 +368,7 @@ os.execv('''))
             batch(steps)
         self.assertEqual(first.exception.code, 'APPROVAL_REQUIRED')
         request = first.exception.details['request_id']
+        self.assertEqual(first.exception.details['ai_review_reason'], 'sudo_batch')
         self.assertIn(request.encode(), self.output)
         self.assertIn('待审批，尚未执行'.encode(), self.output)
         self.assertIn(b'printf approved-end', self.output)
@@ -325,6 +401,7 @@ os.execv('''))
         with self.assertRaises(Exception) as pending:
             terminal.handle('open', {})
         self.assertEqual(pending.exception.code, 'APPROVAL_REQUIRED')
+        self.assertEqual(pending.exception.details['ai_review_reason'], 'terminal_open')
         self.assertFalse(self.transport_log.exists())
         self.assertEqual(self.policy.approve('ssh', pending.exception.details['request_id'], consumes=4)['consumes_left'], 1)
         another = self.terminal('web', 'other-session')

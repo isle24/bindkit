@@ -15,8 +15,8 @@ DDL requires separate explicit authorization and `--unsafe`. Policy limits still
 `export` is also checked; `--database` uses the actual target database. Do not use another alias or client to evade policy.
 
 For rc=5 (`AUTHZ_DENIED` / `SUDO_DENIED`), stop and report the error.
-For an authorized operation that may need human approval, use `exec --json --wait-approval 120`
-in the same agent session. Give the human the terminal link and request ID printed to stderr.
+For an authorized operation that may need approval, use `exec --json --wait-approval 120`
+in the same agent session. If human action is needed, give the human the reason, terminal link and request ID printed to stderr.
 Keep the original call alive to receive its result after approval.
 If the call returns rc=6 with `APPROVAL_REQUIRED` or `APPROVAL_WAIT_TIMEOUT`, give the user the
 request ID and approval URL. After they approve, retry the identical command once in the same
@@ -45,9 +45,14 @@ interactive sudo; the agent uses the managed command path. End a session with
 `sshbind session close ALIAS` or `dbbind session close ALIAS`. Submit one SQL statement per request
 in a continuous database session. Apply the same database write flags and resource limits to each one.
 
+A signed-in operator can take over the current agent session to submit complete SSH commands or SQL on the same connection.
+If a request returns `OPERATOR_IN_CONTROL`, wait until the operator hands it back or the control period expires.
+The operator may grant their own login 1–60 minutes of manual input without per-operation confirmation.
+After handback, check the working directory or database transaction state relevant to the task before continuing.
+
 Independent AI review is off by default. The human may configure it in the AI settings page with
 explicit SSH/database alias scopes. Auto mode may approve a pending eligible request within the same
-CLI invocation; suggest mode always leaves the final decision to the human. It never overrides a deny,
+CLI invocation, including an active `--wait-approval` call. In suggest mode the human decides. Interactive SSH opening and elevated SSH batches need human approval under ask policy. AI never overrides a deny,
 database privilege ceiling, resource whitelist or required --write/--unsafe flags. A provider failure,
 timeout or stale context returns to manual approval. The executing agent must not approve its own request,
 enable AI review, expand scope or alter protected security configuration to bypass a gate.

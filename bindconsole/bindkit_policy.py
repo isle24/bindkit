@@ -245,6 +245,40 @@ def _truncate(text, limit=TARGET_TRUNCATE):
 
 
 _SESSION_APPROVALS = ("sudo_batch", "terminal_open")
+_AI_REVIEW_MESSAGES = {
+    "sudo_batch": "提权批次需要人工核对全部命令。",
+    "terminal_open": "打开可交互提权的 SSH 终端需要人工授权。",
+    "human_only": "此申请已转入人工审批。",
+    "protected_operation": "该命令或 SQL 属于受保护操作，需要人工核对。",
+    "stdin_requires_human": "该命令含标准输入，需要人工核对。",
+    "transport_requires_human": "数据库使用间接或未绑定的 SSH 连接，需要人工核对目标。",
+    "review_disabled": "独立 AI 审批未开启。",
+    "alias_out_of_scope": "当前别名不在此工具的 AI 审批范围内。",
+    "suggestion_only": "AI 处于仅建议模式，最终决定由人工作出。",
+    "model_requested_human": "模型要求人工核对本次操作。",
+    "model_provider_unavailable": "无法完成模型调用，请检查模型配置、凭据和服务状态。",
+    "model_response_invalid": "模型没有返回有效的审批决定。",
+    "review_worker_unavailable": "独立 AI 审核进程未能启动。",
+    "review_timeout": "独立 AI 审核超时。",
+    "review_cancelled": "独立 AI 审核已取消。",
+    "review_expired": "独立 AI 审核任务已过期。",
+    "review_context_changed": "审批期间请求、连接、策略或 AI 配置已变化。",
+    "review_ineligible": "该请求不符合独立 AI 审批条件。",
+    "review_unavailable": "未取得有效的独立 AI 决定，需要人工审批。",
+}
+
+
+def ai_review_feedback(ap):
+    """Project only local reason codes and their fixed labels, never provider text."""
+    action = ap.get("action")
+    reason = action if action in _SESSION_APPROVALS else ap.get("ai_review_reason")
+    if not reason and ap.get("human_only"):
+        reason = "human_only"
+    if isinstance(reason, str) and reason in _AI_REVIEW_MESSAGES:
+        return {"ai_review_reason": reason, "ai_review_message": _AI_REVIEW_MESSAGES[reason]}
+    return {}
+
+
 SENSITIVE_SQL_COLUMN = re.compile(r'pass(?:word|wd|phrase)|pwd|secret|token|api[_-]?key|private.?key|credential', re.I)
 _SQL_LITERAL = re.compile(r"""'(?:''|\\.|[^'])*'|"(?:""|\\.|[^"])*"|"""
                           r'\$(?P<tag>(?:[a-zA-Z_]\w*)?)\$[\s\S]*?\$(?P=tag)\$|'
@@ -515,8 +549,8 @@ def effective_db_policy(raw, alias):
 # sudo 识别（CONTRACT §8.1.2 收紧版）
 #
 # 原「命令位置匹配」可被 bash -c 'sudo ...' / sh -c "sudo ..." / echo $(sudo ...) /
-# eval sudo ... 绕过。现行规则：**命令字符串里任意词边界出现提权关键字就一律视为提权**，
-# 不做位置判断（CONTRACT §8.1.2）。
+# eval sudo ... 绕过。原始命令按全串词边界匹配（CONTRACT §8.1.2）。
+# 已验证的普通会话可将单一 HTTP 只读 URL 中的路径词识别为数据。
 # 代价：`grep sudo /var/log/auth.log`、`cat /etc/passwd`、`mount` 之类也会走审批 ——
 # 这是**刻意接受的误报**：宁可多点一次批准，也不能让提权命令溜过去。
 # 提示文案统一写「检测到提权关键字」。
@@ -530,6 +564,37 @@ SUDO_WORDS = (
 )
 _SUDO_WORD_RE = re.compile(r"\b(%s)\b" % "|".join(re.escape(w) for w in SUDO_WORDS),
                            re.I)
+
+_LITERAL_HTTP_READ = re.compile(
+    r"""[ \t]*curl[ \t]+(?P<flags>(?:(?:-[IfsS]+|--(?:head|fail|silent|show-error)|(?:-X|--request)[ \t]+(?:GET|HEAD))[ \t]+)*)"""
+    r"""(?P<quote>['"]?)(?P<url>https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?"""
+    r"""(?P<path>/[A-Za-z0-9._~/+-]*))(?P=quote)[ \t]*""")
+
+
+def literal_http_read_args(command):
+    """Return fixed GET/HEAD argv when a single literal URL path contains a privilege word."""
+    match = _LITERAL_HTTP_READ.fullmatch(command)
+    if not match or not _SUDO_WORD_RE.search(match["path"]):
+        return None
+    from bindkit_orchestration import protected_operation
+    if protected_operation(command) or {".", ".."}.intersection(match["path"].split("/")):
+        return None
+    flags = match["flags"].split()
+    methods = [i for i, flag in enumerate(flags) if flag in ("-X", "--request")]
+    if methods:
+        if len(methods) != 1:
+            return None
+        index = methods[0]
+        method = flags[index + 1]
+        del flags[index:index + 2]
+        head = any(flag == "--head" or "I" in flag for flag in flags)
+        if method == "GET" and head:
+            return None
+        if method == "HEAD" and not head:
+            flags.append("--head")
+    # A user's curlrc, proxy environment or shell function could change the operation.
+    return ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "curl", "-q",
+            *flags, "--", match["url"]]
 
 
 _SUDO_STRIP_CHARS = ("'", '"', "\\")
@@ -1191,10 +1256,14 @@ def _is_expired(ap, now=None):
     return exp is None or exp <= now
 
 
-def human_approval_usable_once(ap, now=None):
+def _approval_usable_once(ap, decider, now=None):
     uses = ap.get("consumes_left")
-    return (ap.get("status") == "approved" and ap.get("decided_by") == "web"
+    return (ap.get("status") == "approved" and ap.get("decided_by") == decider
             and type(uses) is int and uses == 1 and not ap.get("execution_lease") and not _is_expired(ap, now))
+
+
+def human_approval_usable_once(ap, now=None):
+    return _approval_usable_once(ap, "web", now)
 
 
 def _refresh_expired_quietly(tool, ap):
@@ -1277,17 +1346,62 @@ def approval_matches_session(ap, tool, alias, sid):
             and bool(target.get("target_user")) and target.get("session") == sid)
 
 
-_TERMINAL_REQUEST = ContextVar("bindkit_terminal_request", default=(False, None, None))
+_TERMINAL_REQUEST = ContextVar("bindkit_terminal_request", default=(False, None, None, False))
+_MANUAL_SESSION = ContextVar('bindkit_manual_session', default=None)
 
 
 @contextmanager
-def terminal_approval_request(waiting=False, expected=None, sql_flags=None):
+def manual_session_authorization(tool, alias, sid, *, owner_scope=None, expires_at=None, revision=None):
+    """The session worker sets this only after authenticating the browser that holds control."""
+    token = _MANUAL_SESSION.set({'binding': (tool, alias, sid), 'owner': owner_scope,
+                                 'expires_at': expires_at, 'revision': revision})
+    try:
+        yield
+    finally:
+        _MANUAL_SESSION.reset(token)
+
+
+def operator_owner():
+    manual = _MANUAL_SESSION.get()
+    return manual['owner'] if manual else None
+
+
+@contextmanager
+def terminal_approval_request(waiting=False, expected=None, sql_flags=None, *, _reviewed_by_ai=False):
     """Restrict the existing gate for this one worker dispatch, including its rechecks."""
-    marker = _TERMINAL_REQUEST.set((waiting, expected, sql_flags))
+    marker = _TERMINAL_REQUEST.set((waiting, expected, sql_flags, _reviewed_by_ai))
     try:
         yield
     finally:
         _TERMINAL_REQUEST.reset(marker)
+
+
+def recheck_reviewed_approval(request_id, recheck, *, decided_by_ai):
+    waiting, expected, flags, _ = _TERMINAL_REQUEST.get()
+    if not waiting or expected:
+        return recheck()
+    # Only the synchronous review can admit an AI decision, never a resume payload.
+    with terminal_approval_request(waiting=True, expected=request_id, sql_flags=flags, _reviewed_by_ai=decided_by_ai):
+        return recheck()
+
+
+def defer_ai_review(tool, gate, reason):
+    if not isinstance(reason, str) or reason not in _AI_REVIEW_MESSAGES:
+        reason = "review_unavailable"
+    try:
+        with _ApprovalLock(tool):
+            ap = get_approval(tool, gate["request_id"])
+            if ap and ap.get("status") == "pending":
+                changes = {"ai_review_reason": reason}
+                if ap.get("single_use") or reason in ("protected_operation", "stdin_requires_human", "transport_requires_human"):
+                    changes["human_only"] = True
+                if any(ap.get(key) != value for key, value in changes.items()):
+                    ap.update(changes)
+                    _save_approval(tool, ap)
+                return dict(gate, **ai_review_feedback(ap), human_only=bool(ap.get("human_only")))
+    except OSError:
+        return _deny("STATE_CORRUPT", "无法保存人工审批状态，请检查审批目录。")
+    return dict(gate, **ai_review_feedback({"ai_review_reason": reason}))
 
 
 def _find_approved_for(tool, fp, now, display=None, human_once=False):
@@ -1331,7 +1445,7 @@ def _find_pending_for(tool, fp, now):
     return None
 
 
-def _create_approval(tool, alias, action, target, fp, ttl_s, requester, note=None, session_id=None, human_only=False):
+def _create_approval(tool, alias, action, target, fp, ttl_s, requester, note=None, session_id=None, human_only=False, single_use=False):
     now = _now()
     ap = {
         "id": _new_approval_id(),
@@ -1356,6 +1470,8 @@ def _create_approval(tool, alias, action, target, fp, ttl_s, requester, note=Non
         ap["session_id"] = session_id
     if human_only:
         ap["human_only"] = True
+    if single_use:
+        ap["single_use"] = True
     _save_approval(tool, ap)
     return ap
 
@@ -1405,9 +1521,11 @@ def _decide_approval(tool, approval_id, approving, consumes=1, ttl_s=600, note=N
         ap = get_approval(tool, approval_id)
         if not ap or ap.get("id") != approval_id or (session and not approval_matches_session(ap, tool, *session)):
             raise ValueError("审批单不存在：%s" % approval_id)
-        if ap.get("human_only") or (approving and ap.get("action") in _SESSION_APPROVALS):
+        if ap.get("human_only") or ap.get("action") in _SESSION_APPROVALS:
             if decided_by == "ai":
                 raise ValueError("此请求需要人工审批")
+            consumes = 1
+        if ap.get("single_use"):
             consumes = 1
         if approving and (ap.get("session_id") or ap.get("action") in _SESSION_APPROVALS):
             display = _review_target(ap["action"], ap.get("target"), terminal=bool(ap.get("session_id")))
@@ -1453,7 +1571,7 @@ def finish_approval(tool, approval_id, lease_id, started):
                 ap["status"] = "consumed"
                 ap["consumed_at"] = _iso(_now())
         _save_approval(tool, ap)
-    audit(tool, "ai", ap.get("alias"), ap.get("action"), decision,
+    audit(tool, ap.get("requester", "ai"), ap.get("alias"), ap.get("action"), decision,
           request_id=approval_id, target=ap.get("target"),
           note="execution_started=%s" % ("unknown" if started is None else str(started).lower()))
     return ap
@@ -1481,11 +1599,16 @@ def _allow_direct(tool, requester, alias, action, target=None, note=None):
     return {"decision": "allow"}
 
 
-def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserve=False, session_id=None):
+def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserve=False, session_id=None, ai_reviewable=False):
     """审批流公共部分：命中已批准单→消费放行；否则复用/新建 pending 并返回 ask。"""
     now = _now()
-    waiting, expected, _ = _TERMINAL_REQUEST.get()
-    fp = fingerprint(tool, alias, action, target)
+    waiting, expected, _, reviewed_by_ai = _TERMINAL_REQUEST.get()
+    manual = _MANUAL_SESSION.get() if requester == 'web' and session_id else None
+    if manual and manual['binding'] != (tool, alias, session_id):
+        manual = None
+    # A human and the agent can submit identical text on the same connection. Their tickets are separate.
+    fp_target = [target, manual['owner']] if manual and manual['owner'] else target
+    fp = fingerprint(tool, alias, action, fp_target)
     display = _review_target(action, target, terminal=bool(session_id)) if session_id or action in _SESSION_APPROVALS else None
     try:
         with _ApprovalLock(tool):
@@ -1502,7 +1625,10 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
                 if status != "approved":
                     return _resume_denied(expected, {"denied": "APPROVAL_DENIED", "expired": "APPROVAL_EXPIRED",
                         "consumed": "APPROVAL_CONSUMED"}.get(status, "APPROVAL_CHANGED"))
-                if not human_approval_usable_once(approved, now):
+                if reviewed_by_ai and (not ai_reviewable or not approved.get("single_use") or approved.get("human_only")
+                                       or action in _SESSION_APPROVALS):
+                    return _resume_denied(expected)
+                if not _approval_usable_once(approved, "ai" if reviewed_by_ai else "web", now):
                     return _resume_denied(expected)
             if reserve:
                 for active in iter_approvals(tool):
@@ -1531,6 +1657,10 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
                     result["approval_lease"] = ap["execution_lease"]["id"]
                 return result
             pending = _find_pending_for(tool, fp, now)
+            if (not pending and not expected and manual and manual['expires_at'] is not None
+                    and time.time() < manual['expires_at'] and manual['revision'] == policy_revision(tool)):
+                audit(tool, 'web', alias, action, 'allow', target=display, note='当前会话限时手动授权')
+                return {'decision': 'allow'}
             if pending and display is not None and (pending.get("target") != display or
                     pending.get("review_digest") != hashlib.sha256(display.encode()).hexdigest()):
                 # An already-open approval page must not authorize a different display under the same ID.
@@ -1538,11 +1668,13 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
                 _save_approval(tool, pending)
                 pending = None
             ap = pending
+            human_only = waiting and not ai_reviewable
+            single_use = waiting and ai_reviewable
             if ap is None:
                 ap = _create_approval(tool, alias, action, target, fp, ttl_s,
-                                      requester, session_id=session_id, human_only=waiting)
-            elif waiting and not ap.get("human_only"):
-                ap["human_only"] = True
+                                      requester, session_id=session_id, human_only=human_only, single_use=single_use)
+            elif waiting and not ap.get("human_only") and (human_only or not ap.get("single_use")):
+                ap["human_only" if human_only else "single_use"] = True
                 _save_approval(tool, ap)
     except OSError as e:
         # 契约 §8.1.1：需要建审批单但目录不可写 → deny（fail-closed）
@@ -1560,6 +1692,7 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
         "expires_at": ap.get("expires_at"),
         "started": False,
         **({"human_only": True} if ap.get("human_only") else {}),
+        **ai_review_feedback(ap),
         "message": message,
         "hint": "打开 %s 完成人工审批后原样重试。request_id: %s" % (url, ap.get("id")),
     }
@@ -1615,6 +1748,14 @@ def gate_ssh(alias, command, requester="ai", context=None):
                 "policy_revision": policy_revision("ssh")}, sort_keys=True,
                 separators=(",", ":"), ensure_ascii=False)
             ordinary = context.get("target_uid")
+            if operation == "ordinary_http_read" and context.get("session_id"):
+                from bindkit_privilege import _SENSITIVE
+                user = context.get("target_user")
+                if (context.get("managed") is False and "stdin" not in context
+                        and type(ordinary) is int and ordinary >= 1000
+                        and user and user == (context.get("connection") or {}).get("user")
+                        and user.lower() not in _SENSITIVE and literal_http_read_args(command)):
+                    sudo, word = False, None
             exempt = context.get("approval_exempt") is True \
                 and isinstance(ordinary, int) and not isinstance(ordinary, bool) and ordinary > 0 \
                 and context.get("target_user") in policy["allowed_users"]
@@ -1640,7 +1781,7 @@ def gate_ssh(alias, command, requester="ai", context=None):
             "检测到提权关键字（%s），该操作需要人工审批（服务器 %s）"
             % (word, alias),
             reserve=bool(context and (context.get("managed") or context.get("reserve"))),
-            session_id=(context or {}).get("session_id"))
+            session_id=(context or {}).get("session_id"), ai_reviewable=(context or {}).get("ai_reviewable") is True)
     except Exception as e:                     # noqa: BLE001 —— 闸门绝不抛异常
         try:
             audit("ssh", requester, alias, "exec", "error", target=command,
@@ -1823,7 +1964,8 @@ def gate_db(alias, sql, engine, default_db, requested_write=False,
         return _ask_or_allow(
             "db", alias, required, approval_target, policy["approval_ttl_s"], requester,
             "该操作需要人工审批（别名 %s / 等级 %s）" % (alias, required),
-            session_id=((context or {}).get("connection") or {}).get("session_id"))
+            session_id=((context or {}).get("connection") or {}).get("session_id"),
+            ai_reviewable=(context or {}).get("ai_reviewable") is True)
     except Exception as e:                     # noqa: BLE001 —— 闸门绝不抛异常
         try:
             audit("db", requester, alias, "exec", "error", target=sql,

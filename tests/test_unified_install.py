@@ -216,7 +216,15 @@ class UnifiedInstallTests(unittest.TestCase):
                 self.assertFalse(request['can_resume'])
                 self.assertEqual(entries(), ['manual'])
                 decision = f"{agent_page}/{request['id']}/approve"
-                self.assertFalse(self.api(decision, {'resume': False})['resumed'])
+                control = f'{base}/{agent}/control'
+                self.api(control, {'action': 'take', 'minutes': 1, 'approval_mode': 'policy'})
+                try:
+                    self.assertFalse(self.api(decision, {'resume': False})['resumed'])
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        caller.wait(timeout=.6)
+                    self.assertEqual(entries(), ['manual'])
+                finally:
+                    self.api(control, {'action': 'release'})
                 out, err = caller.communicate(timeout=8)
             finally:
                 if caller.poll() is None:
@@ -235,6 +243,45 @@ class UnifiedInstallTests(unittest.TestCase):
         self.assertEqual(entries(), ['manual', 'agent'])
         self.command(*argv)
         self.assertEqual(entries(), ['manual', 'agent', 'returned'])
+
+    def test_operator_takes_the_original_agent_database_and_returns_it_after_manual_writes(self):
+        self.command(ROOT / 'install.sh')
+        database = self.home / 'shared.sqlite'
+        with closing(sqlite3.connect(database)) as db:
+            db.execute('CREATE TABLE observations(value INTEGER)')
+        (self.home / '.dbbind.json').write_text(json.dumps({'databases': {
+            'shared': {'engine': 'sqlite', 'file': str(database), 'read_only': False}}}))
+        (self.home / '.dbbind/policy.json').write_text(json.dumps({'version': 1, 'defaults': {
+            'max_level': 'write', 'approval': {'write': True}}}))
+        self.env['BINDKIT_AGENT_ID'] = 'shared-operator-fixture'
+        cli = self.bin / 'dbbind'
+        args = [cli, 'exec', '--json']
+        sid = json.loads(self.command(*args, 'shared', 'SELECT 42'))['session_id']
+        self.addCleanup(self.command, cli, 'session', 'close', 'shared')
+        self.start_console('db', self.home, self.loopback_port())
+        self.login('db')
+        base = '/db/api/terminals/' + sid
+        session, = self.api('/db/api/terminals')['sessions']
+        self.assertEqual(session.get('control_state'), 'available')
+        take = {'action': 'take', 'minutes': 5, 'approval_mode': 'manual'}
+        self.assertEqual(self.api(base + '/control', take, status=403, csrf=False)['code'], 'CSRF_MISSING')
+        self.api(base + '/control', take)
+        held, = self.api('/db/api/terminals')['sessions']
+        self.assertEqual((held['id'], held['control_state'], held['control_mode']), (sid, 'mine', 'manual'))
+        self.assertGreater(held['control_expires_at'], time.time())
+        stmt = 'INSERT INTO observations VALUES (72)'
+        self.api(base + '/operator', {'sql': stmt, 'write': True})
+        blocked = subprocess.run([*args, '--write', 'shared', stmt], env=self.env, cwd=self.home,
+                                 capture_output=True, text=True, timeout=8)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.api(base + '/control', {'action': 'release'})
+        after = json.loads(self.command(*args, 'shared', 'SELECT value FROM observations'))
+        self.assertEqual((after['session_id'], after['rows']), (sid, [[72]]))
+        retry = subprocess.run([*args, '--write', 'shared', stmt], env=self.env, cwd=self.home,
+                               capture_output=True, text=True, timeout=8)
+        self.assertEqual(retry.returncode, 6, retry.stderr)
+        data = self.api(base + '/output')
+        self.assertIn(b'INSERT INTO observations', base64.b64decode(data['data']))
 
     def test_restart_in_another_project_opens_its_own_database_for_the_same_alias(self):
         self.command(ROOT / 'install.sh')

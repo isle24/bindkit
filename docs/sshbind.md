@@ -65,7 +65,11 @@ sshbind exec --json --wait-approval 120 --as-user root --batch demo-server 'id -
 
 别名的 sudo 策略决定允许、拒绝或申请人工批准。批准绑定当前批次、身份、连接与策略。批次接受命令参数，遇到非零退出码即停止。若需要根据输出临时决定下一条 root 命令，可在网页手动终端输入 `sudo -i`，以 `exit` 退出 root shell。手动终端的密码提示由操作者应答，隐藏输入不会进入记录。
 
-统一后台默认使用 `http://127.0.0.1:8790/`。从「SSH 终端」选择连接可手动操作，选择 agent 会话可旁观或回看。直接入口为 `/ssh/#/terminals`。关闭网页标签后可在同一有效登录中重新打开手动终端。「结束会话」会关闭连接。命令行使用 `sshbind session close demo-server` 结束当前 agent 的会话。
+普通登录执行 `pwd`、`id`、`uptime` 等命令无需提权审批。在已验证的普通 Linux 受限 shell 中，简单的 HTTP(S) GET 或 HEAD 可以直接执行，例如 `curl -I https://example.org/sudo/status`。实际登录 UID 为 0、显式身份切换及命令中真正的提权操作按该别名的提权策略处理。
+
+统一后台默认使用 `http://127.0.0.1:8790/`。打开 `/ssh/#/terminals`，选择正在运行的 agent 会话，点「接管输入」可在原连接逐条提交命令。支持持久 shell 的连接会保留双方设置的工作目录和环境变量。接管期间，agent 的新命令会收到 `OPERATOR_IN_CONTROL`。交还或到期后即可继续。需要逐键输入、Ctrl+C 或交互式 `sudo -i` 时，选择服务器并新建网页手动终端。
+
+「限时手动免审」可授权当前网页登录在该连接手动操作 1 至 60 分钟。逐键输入的网页 SSH 终端会在手动授权到期或提前结束时关闭。关闭标签页后，可在同一有效登录中找回仍在运行的会话。使用「结束会话」或 `sshbind session close demo-server` 可关闭相应的连接。升级前已打开的旧 agent 会话仍可观看，新建的会话可接管。
 
 服务器页「导入连接」先预览 Xshell `.xsh`/普通 ZIP、FinalShell SSH JSON 或 OpenSSH config，选择条目后补充凭据。
 可多选文件/选择目录/导入 ZIP 格式 `.xts`。提供一次 Xshell 主密码或源 Windows 身份后批量恢复支持版本的密码，不读取引用密钥文件、不执行代理/本地命令、不覆盖现有别名。

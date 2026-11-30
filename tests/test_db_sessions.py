@@ -79,7 +79,7 @@ class DatabaseSessions(unittest.TestCase):
     def query(self, sql, *args, rc=0):
         return self.invoke('exec', '--json', *args, 'fixture', sql, rc=rc)
 
-    def waiting_query(self, sql, *flags, seconds=8):
+    def waiting_query(self, sql, *flags, seconds=8, reason=None):
         proc = subprocess.Popen([sys.executable, str(CLI), 'exec', '--json', '--wait-approval',
                                  str(seconds), *flags, 'fixture', sql], cwd=self.home,
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -90,6 +90,8 @@ class DatabaseSessions(unittest.TestCase):
         self.addCleanup(stop)
         self.assertTrue(select.select([proc.stderr], [], [], 6)[0], 'waiting CLI must promptly give the approval link')
         message = proc.stderr.readline()
+        if reason:
+            self.assertIn(reason, message)
         approval = re.search(r'\bapr_[A-Za-z0-9_]+', message)
         session = re.search(r'/db/#/terminals\?session=([a-f0-9]{32})', message)
         self.assertIsNotNone(approval, message)
@@ -121,15 +123,60 @@ class DatabaseSessions(unittest.TestCase):
     def test_wait_timeout_leaves_approved_write_for_explicit_same_session_retry(self):
         self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
         sql = 'INSERT INTO items VALUES (18)'
-        proc, rid, sid = self.waiting_query(sql, '--write', seconds=1)
+        proc, rid, sid = self.waiting_query(sql, '--write', seconds=1, reason='review_disabled')
         result = json.loads(proc.communicate(timeout=4)[0])
         self.assertEqual((proc.returncode, result['error']['code'], result['error']['request_id']),
                          (6, 'APPROVAL_WAIT_TIMEOUT', rid))
+        self.assertEqual(result['error'].get('ai_review_reason'), 'review_disabled')
+        self.assertIn('未开启', result['error']['ai_review_message'])
         self.policy.approve('db', rid, decided_by='web')
         self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id=18')['rows'], [[0]])
         retry = self.query(sql, '--write')
         self.assertEqual((retry['session_id'], retry['affected_rows']), (sid, 1))
         self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id=18')['rows'], [[1]])
+
+    def start_scoped_reviewer(self):
+        from bindkit_ai import ReviewController
+        from test_ai import FakeProvider, FakeVault
+        import threading
+
+        self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        provider = FakeProvider()
+        reviewer = ReviewController(vault=FakeVault(), provider=provider)
+        reviewer.save_config({'mode': 'auto', 'scopes': {'ssh': [], 'db': ['fixture']}, 'model': 'synthetic'})
+        worker = threading.Thread(target=reviewer.worker, args=(self.policy,), daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 3)
+        self.addCleanup(reviewer.service_stop)
+        deadline = time.monotonic() + 3
+        while not (reviewer.home / 'worker.json').exists() and worker.is_alive() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertEqual(reviewer.service_status()['pid'], os.getpid())
+        return provider
+
+    def test_waiting_cli_uses_the_independent_scoped_review_before_waiting_for_a_human(self):
+        self.start_scoped_reviewer()
+        sql = 'INSERT INTO items VALUES (31)'
+        result = self.query(sql, '--write', '--wait-approval', '1')
+        self.assertEqual(result['affected_rows'], 1)
+        row, = self.policy.list_approvals('db', alias='fixture')
+        self.assertEqual((row['session_id'], row['decided_by'], row['status'], row['consumes_left']),
+                         (result['session_id'], 'ai', 'consumed', 0))
+        self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id=31')['rows'], [[1]])
+
+    def test_waiting_cli_never_writes_after_model_rejection_or_invalid_output(self):
+        provider = self.start_scoped_reviewer()
+        provider.response = {'decision': 'reject', 'reason': 'untrusted-model-text'}
+        denied = self.query('INSERT INTO items VALUES (32)', '--write', '--wait-approval', '1', rc=5)
+        self.assertEqual(denied['error']['code'], 'AUTHZ_DENIED')
+        self.assertEqual(self.policy.get_approval('db', denied['error']['request_id'])['decided_by'], 'ai')
+        provider.response = {'decision': 'approve', 'reason': 'untrusted-model-text', 'unexpected': True}
+        waiting = self.query('INSERT INTO items VALUES (33)', '--write', '--wait-approval', '1', rc=6)
+        self.assertEqual(waiting['error']['ai_review_reason'], 'model_response_invalid')
+        pending = self.policy.get_approval('db', waiting['error']['request_id'])
+        self.assertEqual((pending['status'], pending['human_only']), ('pending', True))
+        self.assertNotIn('untrusted-model-text', json.dumps([denied, waiting, pending]))
+        self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id IN (32, 33)')['rows'], [[0]])
 
     def test_interrupted_waiter_returns_one_result_and_never_runs_from_a_later_approval(self):
         self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
@@ -336,7 +383,10 @@ class DatabaseSessions(unittest.TestCase):
         self.assertTrue(row.get('session_id'))
         scoped = [row['session_id'], 'approvals']
         self.assertEqual(dispatch('GET', [web_sid, 'approvals'])['approvals'], [])
-        self.assertFalse(dispatch('GET', scoped)['approvals'][0]['can_resume'])
+        card, = dispatch('GET', scoped)['approvals']
+        self.assertFalse(card['can_resume'])
+        self.assertEqual(card['ai_review_reason'], 'review_disabled')
+        self.assertEqual(card['ai_review_message'], err['ai_review_message'])
         self.assertFalse(dispatch('POST', scoped + [row['id'], 'approve'], {'resume': True})['resumed'])
         with closing(sqlite3.connect(self.file)) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM items').fetchone(), (3,))

@@ -79,6 +79,7 @@ tests/test_imports.py
 tests/test_install_integrations.py
 tests/test_privilege.py
 tests/test_sessions.py
+tests/test_operator_control.py
 tests/test_ssh_terminal.py
 tests/test_db_sessions.py
 tests/test_native_terminals.py

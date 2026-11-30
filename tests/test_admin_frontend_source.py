@@ -482,6 +482,85 @@ async function mount(mode, writable) {
         result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_operator_runs_commands_in_the_selected_agent_session_and_returns_control(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  session.mode='agent'; session.state='open'; session.control_state='available';
+  post=(url, body)=>{
+    if (url===path+'/control') {
+      if (body.action==='release') Object.assign(session,{control_state:'available',control_mode:null,control_expires_at:null});
+      else Object.assign(session,{control_state:'mine',control_mode:body.approval_mode,control_expires_at:Date.now()/1000+300});
+    }
+    return {};
+  };
+  await mount();
+  await click(button('接管输入'));
+  const form=modals.at(-1); assert(form,'takeover must be explicit');
+  find('control-minutes').value='5'; find('control-approval-mode').value='manual';
+  await click(find('control-confirm'));
+  assert.deepEqual(mutations().at(-1),{method:'post',url:path+'/control',body:{action:'take',minutes:5,approval_mode:'manual'}});
+  assert(button('交还给 Agent')); assert.equal(tty.options.disableStdin,true);
+  const command=find('terminal-command'); command.value='pwd'; command.events.input();
+  await click(button('执行命令'));
+  assert.deepEqual(mutations().at(-1),{method:'post',url:path+'/operator',body:{command:'pwd'}});
+  await click(button('交还给 Agent'));
+  assert.deepEqual(mutations().at(-1),{method:'post',url:path+'/control',body:{action:'release'}});
+  assert(!button('执行命令')); assert(button('接管输入'));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_approving_then_granting_manual_input_does_not_reissue_the_sql_on_grant_failure(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  Object.assign(session,{mode:'agent',state:'open',control_state:'mine',control_mode:'policy',control_expires_at:Date.now()/1000+300});
+  const request={...item,tool:'db',action:'write',ai_review_message:'合成审核原因',target:JSON.stringify({version:2,
+      engine:'sqlite',database:'main',sql:'INSERT INTO t VALUES (7)',write:true,unsafe:false,connection:{session_id:session.id}})};
+  items=[request]; await mount('db');
+  assert(hasText('合成审核原因'));
+  post=(url,body)=>{
+    if (url===path+'/control') throw {status:409,message:'接管已结束'};
+    assert.equal(url,path+'/approvals/review-1/approve'); assert.deepEqual(body,{resume:true});
+    items=[]; return {approval:{...request,status:'consumed'},resumed:true};
+  };
+  await click(button('批准并限时手动免审…'));
+  assert.equal(mutations().length,0);
+  find('control-minutes').value='4'; await click(find('control-confirm'));
+  assert.deepEqual(mutations().map(r=>r.url),[path+'/approvals/review-1/approve',path+'/control']);
+  assert.deepEqual(mutations()[1].body,{action:'take',approval_mode:'manual',minutes:4});
+  assert(hasText('原 SQL 已执行') && hasText('限时授权未确认'));
+  await refresh(); assert.equal(mutations().length,2);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_approving_an_agent_request_with_takeover_holds_input_before_approval(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  Object.assign(session,{mode:'agent',state:'open',control_state:'available',control_mode:null});
+  const request={...item,tool:'db',action:'write',requester:'ai',can_resume:false,target:JSON.stringify({version:2,
+      engine:'sqlite',database:'main',sql:'INSERT INTO t VALUES (77)',write:true,unsafe:false,connection:{session_id:session.id}})};
+  items=[request]; await mount('db');
+  post=(url,body)=>{
+    if (url===path+'/control') {
+      Object.assign(session,{control_state:'mine',control_mode:'manual',control_expires_at:Date.now()/1000+240});
+      return session;
+    }
+    assert.equal(url,path+'/approvals/review-1/approve'); assert.deepEqual(body,{resume:false});
+    items=[]; return {approval:{...request,status:'approved'},resumed:false};
+  };
+  await click(button('限时接管并批准一次…'));
+  assert.equal(mutations().length,0);
+  find('control-minutes').value='4'; await click(find('control-confirm'));
+  assert.deepEqual(mutations().map(r=>r.url),[path+'/control',path+'/approvals/review-1/approve']);
+  assert(hasText('交还后')); assert(button('交还给 Agent'));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_grant_only_click_cannot_start_sql_when_permissions_refresh(self):
         script = TERMINAL_APPROVAL_HARNESS + r'''
 (async () => {

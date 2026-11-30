@@ -915,11 +915,12 @@ class SecretStore:
 # ---------------------------------------------------------------------------
 
 class Session:
-    __slots__ = ("expires_at", "nonce")
+    __slots__ = ("expires_at", "nonce", "token")
 
-    def __init__(self, expires_at, nonce):
+    def __init__(self, expires_at, nonce, token):
         self.expires_at = expires_at
         self.nonce = nonce
+        self.token = token
 
 
 class SessionManager:
@@ -984,7 +985,7 @@ class SessionManager:
                 return None                # 已登出 / 已被更新 epoch 吊销
         except ConsoleError:
             return None
-        return Session(expires_at, nonce)
+        return Session(expires_at, nonce, token)
 
     def revoke_all(self):
         """服务端吊销所有会话（epoch+1），返回新 epoch。"""
@@ -1071,13 +1072,18 @@ class ApprovalStore:
         self._lock = threading.Lock()
 
     @staticmethod
-    def public(ap):
+    def public(ap, policy_module=None):
         # Targets and notes have already passed the policy's review redaction.
         fields = ("id", "tool", "alias", "action", "target", "requester", "session_id", "status",
                   "created_at", "expires_at", "decided_at", "decided_by", "consumes_left",
                   "consumed_at", "ttl_s", "note")
         item = {key: ap[key] for key in fields if key in ap}
         item["human_only"] = bool(ap.get("human_only") or ap.get("action") in ("sudo_batch", "terminal_open"))
+        if ap.get("single_use"):
+            item["single_use"] = True
+        feedback = getattr(policy_module, "ai_review_feedback", None)
+        if feedback:
+            item.update(feedback(ap))
         return item
 
     def get(self, approval_id):
@@ -1559,11 +1565,11 @@ class ConsoleApp:
     def list_approvals(self, status_filter):
         if status_filter not in ("pending", "all"):
             raise ConsoleError("INVALID_PARAM", "status 只能是 pending 或 all")
-        return {"approvals": [self.approvals.public(ap) for ap in self.approvals.list(status_filter)]}
+        return {"approvals": [self.approvals.public(ap, self.policy_module) for ap in self.approvals.list(status_filter)]}
 
     def decide_approval(self, approval_id, approve, body, source="127.0.0.1"):
         result = self.approvals.decide(approval_id, approve, body)
-        return {"approval": self.approvals.public(result)}
+        return {"approval": self.approvals.public(result, self.policy_module)}
 
     def list_audit(self, query):
         params = _flat_query(query)

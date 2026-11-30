@@ -122,6 +122,16 @@ def test_ssh_sudo():
           and r.get("request_id"), r)
     # 非提权命令在有策略时也 allow 并写审计
     check("非提权命令 allow", P.gate_ssh("other", "uptime")["decision"] == "allow")
+    login = {"operation": "ordinary_http_read", "session_id": "fixture-session", "managed": False,
+             "target_user": "operator", "target_uid": 1001, "connection": {"user": "operator"}}
+    url_command = "curl https://fixture.invalid/sudo/status"
+    for change in ({"target_uid": 0}, {"target_uid": None}, {"managed": True}, {"session_id": None},
+                   {"connection": {}}, {"target_user": None, "connection": {}},
+                   {"target_user": "root", "connection": {"user": "root"}}, {"stdin": {"bytes": 1}}):
+        r = P.gate_ssh("denybox", url_command, context=dict(login, **change))
+        check("只读 URL 需要完整普通登录会话 %s" % change, r["decision"] == "deny", r)
+    r = P.gate_ssh("denybox", "sudo id", context=login)
+    check("只读 URL 上下文仍检查实际命令", r["decision"] == "deny", r)
 
 
 # ---------------------------------------------------------------------------
