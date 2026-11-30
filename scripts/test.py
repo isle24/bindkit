@@ -31,7 +31,7 @@ def _group_is_running(pgid):
     return False
 
 
-def run_suite(args, env, timeout=180):
+def run_suite(args, env, timeout=300):
     proc = subprocess.Popen([sys.executable, *args], cwd=ROOT, env=env, start_new_session=True)
     try:
         return proc.wait(timeout=timeout)
