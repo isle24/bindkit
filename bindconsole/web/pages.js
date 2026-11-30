@@ -1459,7 +1459,7 @@
       alias: raw.alias || '',
       action: raw.action || '',
       target: raw.target || '',
-      scope: sessionApproval(raw.action) ? parseApprovalScope(raw) : null,
+      scope: parseApprovalScope(raw),
       requester: raw.requester || '',
       createdAt: raw.created_at || '',
       expiresAt: raw.expires_at || '',
@@ -1486,38 +1486,61 @@
 
   function sessionApproval(action) { return action === 'sudo_batch' || action === 'terminal_open'; }
 
+  function canApprove(approval, inTerminal) { return !!approval.scope || (!inTerminal && !sessionApproval(approval.action)); }
+
   function parseApprovalScope(approval) {
     var target;
     try { target = JSON.parse(approval.target); } catch (error) { return null; }
+    if (!target || typeof target !== 'object') return null;
+    if (approval.tool === 'db' && (approval.action === 'write' || approval.action === 'ddl')) {
+      return typeof target.engine === 'string' && target.engine && typeof target.sql === 'string' && target.sql.trim() ? target : null;
+    }
+    if (!sessionApproval(approval.action) && approval.action !== 'sudo') return null;
     var batch = approval.action === 'sudo_batch';
-    if (!target || target.version !== 2 || !target.connection || typeof target.connection.host !== 'string' ||
+    if (target.version !== 2 || !target.connection || typeof target.connection.host !== 'string' ||
         !target.connection.host || typeof target.target_user !== 'string' || !target.target_user) return null;
-    if ((!batch || target.session !== undefined) && (typeof target.session !== 'string' || !target.session)) return null;
+    if ((approval.action === 'terminal_open' || target.session !== undefined) && (typeof target.session !== 'string' || !target.session)) return null;
+    if (approval.action === 'sudo' && (typeof target.command !== 'string' || !target.command.trim())) return null;
     if (batch && (!Array.isArray(target.commands) || !target.commands.length ||
         !target.commands.every(function (command) { return typeof command === 'string' && command.trim(); }))) return null;
     return target;
   }
 
   function approvalTarget(approval) {
-    if (!sessionApproval(approval.action)) {
+    var target = approval.scope;
+    if (!target && !sessionApproval(approval.action)) {
       return UI.el('pre', { 'class': 'approval-target', text: approval.target || '—' });
     }
-    var target = approval.scope;
     if (!target) return UI.el('p', { 'class': 'approval-note', text: '授权范围不完整。请拒绝这条记录，让发起人重新提交。' });
     var batch = approval.action === 'sudo_batch';
-    var connection = target.connection;
-    var host = connection.host || approval.alias;
-    if (host.indexOf(':') !== -1 && host[0] !== '[') host = '[' + host + ']';
-    var destination = (connection.user ? connection.user + '@' : '') + host + (connection.port ? ':' + connection.port : '');
-    var account = target.target_user + (Number.isInteger(target.target_uid) ? ' · UID ' + target.target_uid : (batch ? ' · UID 未解析' : ''));
+    var shell = approval.action === 'terminal_open';
+    var sql = approval.tool === 'db';
+    var connection = target.connection || {};
     var details = UI.el('div', { 'class': 'approval-scope' });
-    if (!batch) {
+    if (shell) {
       details.appendChild(UI.el('p', { text: '批准后，发起人可在 ' + approval.alias +
         ' 的手动终端直接输入命令，包括 sudo -i。提权取决于远端 sudo 配置，此授权持续到该会话关闭。' }));
     }
     var facts = UI.el('dl', { 'class': 'approval-bindings' });
-    var fields = [[batch ? '执行账号' : '登录账号', account], ['绑定连接', destination]];
-    if (target.session) fields.push(['会话', target.session]);
+    var fields = [];
+    if (sql) {
+      fields.push(['引擎', ENGINE_LABELS[target.engine] || target.engine], ['默认数据库', target.database || '未指定']);
+      if (typeof target.write === 'boolean' && typeof target.unsafe === 'boolean') {
+        var flags = [target.write && '--write', target.unsafe && '--unsafe'].filter(Boolean);
+        fields.push(['提交参数', flags.length ? flags.join(' ') : '默认']);
+      }
+      if (target.operation === 'export') fields.push(['操作', '导出']);
+    } else {
+      var account = target.target_user + (Number.isInteger(target.target_uid) ? ' · UID ' + target.target_uid : (shell ? '' : ' · UID 未解析'));
+      fields.push([shell ? '登录账号' : '执行账号', account]);
+    }
+    if (connection.host) {
+      var host = connection.host;
+      if (host.indexOf(':') !== -1 && host[0] !== '[') host = '[' + host + ']';
+      fields.push(['绑定连接', (connection.user ? connection.user + '@' : '') + host + (connection.port ? ':' + connection.port : '')]);
+    }
+    if (target.session || connection.session_id) fields.push(['会话', target.session || connection.session_id]);
+    if (target.stdin) fields.push(['标准输入', target.stdin.bytes + ' 字节 · SHA-256 ' + target.stdin.sha256]);
     fields.forEach(function (entry) {
       facts.appendChild(UI.el('dt', { text: entry[0] }));
       facts.appendChild(UI.el('dd', { text: entry[1] }));
@@ -1528,8 +1551,55 @@
       var steps = UI.el('ol', { 'class': 'approval-commands' });
       target.commands.forEach(function (command) { steps.appendChild(UI.el('li', {}, [UI.el('pre', { text: command })])); });
       details.appendChild(steps);
+    } else if (!shell) {
+      details.appendChild(UI.el('pre', { 'class': 'approval-target', text: sql ? target.sql : target.command }));
+      details.appendChild(UI.el('details', { 'class': 'approval-binding-detail' }, [
+        UI.el('summary', { text: '查看完整绑定信息' }), UI.el('pre', { 'class': 'approval-target', text: approval.target })
+      ]));
     }
     return details;
+  }
+
+  function approvalCard(approval, sessionId) {
+    var card = UI.el('div', {
+      'class': 'approval-card',
+      'data-status': approval.status,
+      'data-id': approval.id,
+      'data-testid': 'approval-card'
+    });
+    var top = UI.el('div', { 'class': 'approval-top' });
+    if (approval.tool) top.appendChild(UI.badge(approval.tool, approval.tool === 'db' ? 'purple' : 'blue', { plain: true }));
+    top.appendChild(UI.badge(ACTION_LABELS[approval.action] || approval.action || '—', approval.action === 'ddl' ? 'red' : (approval.action === 'write' ? 'amber' : 'blue'), {
+      plain: true,
+      title: ACTION_LABELS[approval.action] || approval.action
+    }));
+    top.appendChild(UI.el('span', { 'class': 'approval-alias', text: approval.alias || '—' }));
+    if (approval.status !== 'pending' || sessionId) top.appendChild(statusBadge(approval.status));
+    if (!sessionId) {
+      var countdown = UI.el('span', { 'class': 'approval-countdown' });
+      countdown.setAttribute(COUNTDOWN_ATTR, approval.expiresAt);
+      top.appendChild(countdown);
+    }
+    card.appendChild(top);
+    card.appendChild(approvalTarget(approval));
+
+    var meta = UI.el('div', { 'class': 'approval-meta' });
+    if (sessionId) {
+      meta.appendChild(UI.el('span', { text: '审批单 ' + approval.id }));
+      var scope = approval.scope;
+      if (!scope || (!scope.session && !(scope.connection && scope.connection.session_id))) {
+        meta.appendChild(UI.el('span', { text: '会话 ' + sessionId }));
+      }
+    }
+    meta.appendChild(UI.el('span', { text: '创建 ' + UI.fmtDateTime(approval.createdAt) }));
+    meta.appendChild(UI.el('span', { text: '过期 ' + UI.fmtDateTime(approval.expiresAt) }));
+    if (approval.requester) meta.appendChild(UI.el('span', { text: '发起者 ' + approval.requester }));
+    if (approval.consumesLeft !== undefined && approval.consumesLeft !== null) {
+      meta.appendChild(UI.el('span', { text: '可用次数 ' + approval.consumesLeft }));
+    }
+    card.appendChild(meta);
+    if (approval.note) card.appendChild(UI.el('div', { 'class': 'approval-note', text: '备注：' + approval.note }));
+    return card;
   }
 
   function approvalsPage(view, ctx) {
@@ -1640,10 +1710,10 @@
         return btn;
       }
 
-      if (!sessionApproval(approval.action) || approval.scope) {
+      if (canApprove(approval)) {
         row.appendChild(makeBtn('批准（一次性）', 'approve-once-' + approval.id, { consumes: 1 }));
       }
-      if (!sessionApproval(approval.action)) {
+      if (!sessionApproval(approval.action) && approval.raw.human_only !== true) {
         row.appendChild(makeBtn('批准 5 分钟', 'approve-ttl-' + approval.id, { ttl_s: 300 }));
         row.appendChild(makeBtn('批准 10 次', 'approve-consumes-' + approval.id, { consumes: 10 }));
       }
@@ -1670,39 +1740,7 @@
 
       var list = UI.el('div', { 'class': 'approval-list', 'data-testid': 'approvals-list' });
       current.forEach(function (approval) {
-        var card = UI.el('div', {
-          'class': 'approval-card',
-          'data-status': approval.status,
-          'data-id': approval.id,
-          'data-testid': 'approval-card'
-        });
-
-        var top = UI.el('div', { 'class': 'approval-top' });
-        if (approval.tool) top.appendChild(UI.badge(approval.tool, approval.tool === 'db' ? 'purple' : 'blue', { plain: true }));
-        top.appendChild(UI.badge(ACTION_LABELS[approval.action] || approval.action || '—', approval.action === 'ddl' ? 'red' : (approval.action === 'write' ? 'amber' : 'blue'), {
-          plain: true,
-          title: ACTION_LABELS[approval.action] || approval.action
-        }));
-        top.appendChild(UI.el('span', { 'class': 'approval-alias', text: approval.alias || '—' }));
-        if (approval.status !== 'pending') top.appendChild(statusBadge(approval.status));
-        var countdownEl = UI.el('span', { 'class': 'approval-countdown' });
-        countdownEl.setAttribute(COUNTDOWN_ATTR, approval.expiresAt);
-        top.appendChild(countdownEl);
-        card.appendChild(top);
-
-        card.appendChild(approvalTarget(approval));
-
-        var meta = UI.el('div', { 'class': 'approval-meta' });
-        meta.appendChild(UI.el('span', { text: '创建 ' + UI.fmtDateTime(approval.createdAt) }));
-        meta.appendChild(UI.el('span', { text: '过期 ' + UI.fmtDateTime(approval.expiresAt) }));
-        if (approval.requester) meta.appendChild(UI.el('span', { text: '发起者 ' + approval.requester }));
-        if (approval.consumesLeft !== undefined && approval.consumesLeft !== null) {
-          meta.appendChild(UI.el('span', { text: '可用次数 ' + approval.consumesLeft }));
-        }
-        card.appendChild(meta);
-
-        if (approval.note) card.appendChild(UI.el('div', { 'class': 'approval-note', text: '备注：' + approval.note }));
-
+        var card = approvalCard(approval);
         var actions = actionButtons(approval, card);
         if (actions) card.appendChild(actions);
 
@@ -2339,6 +2377,7 @@
     load();
   }
 
+  BC.approvals = { normalize: normalizeApproval, card: approvalCard, canApprove: canApprove };
   BC.pages = {
     setup: setupPage,
     login: loginPage,

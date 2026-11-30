@@ -58,8 +58,10 @@ BindKit 按 agent 标识和服务器别名复用普通用户的远端 shell。Co
 实际登录 UID 为 0 或远端不具备普通 shell 所需工具时，命令在独立进程中执行，仍归入同一会话记录。JSON 中的 `persistent_shell` 可用于识别这种情况。提权命令使用受管执行入口。需要按顺序执行多条已知命令时，把完整命令逐条作为参数传入：
 
 ```bash
-sshbind exec --json --as-user root --batch demo-server 'id -u' 'uptime'
+sshbind exec --json --wait-approval 120 --as-user root --batch demo-server 'id -u' 'uptime'
 ```
+
+在网页终端核对目标账号和批次中的每一条命令后可批准一次。上例让发起批次的 agent 最多等待 120 秒，获批后在原调用中继续。已经返回待审批结果的调用需在获批后原样重试。手动 SSH 会话的「批准并连接」会直接打开当前终端，授权持续到该会话关闭。
 
 别名的 sudo 策略决定允许、拒绝或申请人工批准。批准绑定当前批次、身份、连接与策略。批次接受命令参数，遇到非零退出码即停止。若需要根据输出临时决定下一条 root 命令，可在网页手动终端输入 `sudo -i`，以 `exit` 退出 root shell。手动终端的密码提示由操作者应答，隐藏输入不会进入记录。
 

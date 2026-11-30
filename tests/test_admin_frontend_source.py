@@ -47,6 +47,82 @@ const change=async(n,value)=>{n.value=value;await n.events.change({preventDefaul
 '''
 
 
+TERMINAL_HARNESS = FRONTEND_HARNESS + r'''
+Object.defineProperty(N.prototype, 'classList', {get: () => ({add(){}, toggle(){}})});
+UI.errorBanner = error => make('error', {text: [error.message, error.hint].filter(Boolean).join(' ')});
+let onVisible;
+document.hidden = false;
+document.addEventListener = (name, fn) => {if (name === 'visibilitychange') onVisible = fn;};
+document.removeEventListener = () => {};
+global.location = {hash: '#/terminals?session=fixture'};
+window.matchMedia = () => ({matches: true});
+global.ResizeObserver = class {observe() {} disconnect() {}};
+const timers = new Map(); let sequence = 0;
+global.setTimeout = (fn, milliseconds) => {
+  const id = ++sequence;
+  if (!milliseconds) queueMicrotask(fn); else timers.set(id, fn);
+  return id;
+};
+global.clearTimeout = id => timers.delete(id);
+window.FitAddon = {FitAddon: class {proposeDimensions() {return {cols: 100, rows: 30};}}};
+let tty;
+window.Terminal = class {
+  constructor(options) {
+    tty = this; this.options = options; this.cols = options.cols; this.rows = options.rows;
+    this.rendered = []; this.textarea = make('textarea'); this.parser = {registerOscHandler() {}};
+  }
+  open() {} loadAddon() {} focus() {} dispose() {this.disposed = true;}
+  resize(cols,rows) {this.cols = cols; this.rows = rows;}
+  onData(fn) {this.send = fn;}
+  onBinary(fn) {this.binary = fn;}
+  write(bytes, done) {
+    this.rendered.push(Buffer.from(bytes));
+    if (this.send) this.send('automatic reply during history replay');
+    done();
+  }
+};
+eval(fs.readFileSync('bindconsole/web/terminals.js', 'utf8'));
+'''
+
+
+TERMINAL_APPROVAL_HARNESS = TERMINAL_HARNESS + r'''
+const view = make('view'), base = '/api/terminals', path = base + '/fixture';
+const session = {id:'fixture', alias:'demo', mode:'web', state:'pending', writable:false, created_at:1800000000};
+const item = {id:'review-1', tool:'ssh', alias:'demo', requester:'web', status:'pending',
+  expires_at:new Date(Date.now()+600000).toISOString(), can_resume:true, action:'terminal_open',
+  target:JSON.stringify({version:2, connection:{user:'operator',host:'fixture.invalid',port:2222},
+    target_user:'operator',session:session.id})};
+let items = [], list = () => ({approvals:items}), post = () => ({}), transcript = '';
+function descendants(node) {return [node, ...node.children.flatMap(descendants)];}
+const visible = () => descendants(view).filter(node => {
+  for (let el=node; el; el=el.parentNode) if (el.hidden) return false;
+  return true;
+});
+const button = label => visible().find(node => node.tag==='button' && node.textContent===label);
+const hasText = text => visible().some(node => node.textContent.includes(text));
+N.prototype.querySelectorAll = function(tag) {return descendants(this).filter(node => node.tag===tag);};
+UI.countdown = iso => ({state:Date.parse(iso)<=Date.now()?'expired':'normal'});
+BC.app.navigate = hash => {location.hash=hash;};
+BC.app.refreshStatus = async () => {};
+async function mount(tool='ssh') {
+  BC.app.state.tool=tool; BC.app.state.resource=tool==='ssh'?'servers':'databases';
+  handler = (method, url, body) => {
+    if (method==='post') return post(url,body);
+    if (url===base) return {sessions:[{...session}]};
+    if (url===path+'/approvals') return list();
+    return {[BC.app.state.resource]:[{alias:'demo',usable:true}]};
+  };
+  net.fetch = async (url, options) => {
+    assert.equal(url,path+'/output');
+    return {state:session.state, data:options.query.offset?'':Buffer.from(transcript).toString('base64'),
+      more:false, offset:Buffer.byteLength(transcript), cols:80, rows:24};
+  };
+  await BC.pages.terminals(view,{epoch:1}); await flush();
+}
+const mutations = () => requests.filter(r => r.method==='post' && !r.url.endsWith('/resize'));
+'''
+
+
 @unittest.skipUnless(shutil.which('node'), 'Node is required for frontend checks')
 class AdminFrontendTests(unittest.TestCase):
     def test_logout_only_clears_the_session_after_success_or_unauthorized(self):
@@ -192,19 +268,21 @@ const items = [
   {id:'shell', action:'terminal_open', target:JSON.stringify({...bindings,target_user:'operator',target_uid:null})},
   {id:'broken', action:'sudo_batch', target:'invalid target'},
   {id:'detached', action:'sudo_batch', target:JSON.stringify({...bindings,session:undefined,commands:['pwd']})},
-  {id:'ordinary', action:'sudo', target:'original command'}
+  {id:'ordinary', action:'sudo', requester:'ai', target:'original command'},
+  {id:'waiting', action:'sudo', requester:'ai', human_only:true, target:'waiting command'}
 ].map(item=>({...item,alias:'demo',tool:'ssh',status:'pending'}));
 (async () => {
   handler = () => ({approvals:items});
   BC.pages.approvals(make('view'),{epoch:1}); await flush();
-  assert.deepEqual(nodes.filter(n=>n.tag==='pre').map(n=>n.textContent),[...commands,'pwd','original command']);
+  assert.deepEqual(nodes.filter(n=>n.tag==='pre').map(n=>n.textContent),[...commands,'pwd','original command','waiting command']);
   assert(!find('approve-once-broken') && find('reject-broken'));
-  assert(find('approve-once-ordinary') && find('approve-ttl-ordinary'));
+  assert(find('approve-once-ordinary') && find('approve-ttl-ordinary') && find('approve-consumes-ordinary'));
+  assert(find('reject-waiting'));
   assert(nodes.some(n=>n.textContent.includes('root') && n.textContent.includes('UID 0')));
   assert(nodes.some(n=>n.textContent.includes('operator@fixture.invalid:2222')));
   assert(nodes.some(n=>n.textContent.includes('sudo -i') && n.textContent.includes('会话关闭')));
   assert(nodes.some(n=>n.textContent.includes('session-fixture')));
-  for (const id of ['batch','shell','detached']) {
+  for (const id of ['batch','shell','detached','waiting']) {
     assert(find('approve-once-'+id));
     assert(!find('approve-ttl-'+id) && !find('approve-consumes-'+id));
   }
@@ -214,41 +292,7 @@ const items = [
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_terminal_stream_replay_ownership_paste_and_unknown_delivery(self):
-        script = FRONTEND_HARNESS + r'''
-Object.defineProperty(N.prototype, 'classList', {get: () => ({add(){}, toggle(){}})});
-UI.errorBanner = error => make('error', {text: error.message});
-let onVisible;
-document.hidden = false;
-document.addEventListener = (name, fn) => {if (name === 'visibilitychange') onVisible = fn;};
-document.removeEventListener = () => {};
-global.location = {hash: '#/terminals?session=fixture'};
-window.matchMedia = () => ({matches: true});
-global.ResizeObserver = class {observe() {} disconnect() {}};
-const timers = new Map(); let sequence = 0;
-global.setTimeout = (fn, milliseconds) => {
-  const id = ++sequence;
-  if (!milliseconds) queueMicrotask(fn); else timers.set(id, fn);
-  return id;
-};
-global.clearTimeout = id => timers.delete(id);
-window.FitAddon = {FitAddon: class {proposeDimensions() {return {cols: 100, rows: 30};}}};
-let tty;
-window.Terminal = class {
-  constructor(options) {
-    tty = this; this.options = options; this.cols = options.cols; this.rows = options.rows;
-    this.rendered = []; this.textarea = make('textarea'); this.parser = {registerOscHandler() {}};
-  }
-  open() {} loadAddon() {} focus() {} dispose() {this.disposed = true;}
-  resize(cols,rows) {this.cols = cols; this.rows = rows;}
-  onData(fn) {this.send = fn;}
-  onBinary(fn) {this.binary = fn;}
-  write(bytes, done) {
-    this.rendered.push(Buffer.from(bytes));
-    if (this.send) this.send('automatic reply during history replay');
-    done();
-  }
-};
-eval(fs.readFileSync('bindconsole/web/terminals.js', 'utf8'));
+        script = TERMINAL_HARNESS + r'''
 const transcript = Buffer.from('历史输出');
 const inputRequests = () => requests.filter(r => r.url.endsWith('/input'));
 let receiveInput = () => ({});
@@ -318,6 +362,170 @@ async function mount(mode, writable) {
         result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_gated_terminal_creation_opens_the_returned_session_from_both_entry_points(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  location.hash='#/terminals';
+  await mount();
+  post = () => {throw {code:'APPROVAL_REQUIRED',request_id:item.id,session_id:'special/id',message:'fixture gate'};};
+  const expected='#/terminals?session=special%2Fid';
+  await change(find('terminal-alias'),'demo'); await click(find('terminal-new'));
+  assert.equal(location.hash,expected,'a gated create must select its pending terminal');
+  location.hash='#/servers';
+  await BC.terminals.openFromRow('demo',make('button'),{epoch:1});
+  assert.equal(location.hash,expected); assert.equal(modals.length,0);
+  assert.deepStrictEqual(mutations().map(r=>[r.url,r.body]),[[base,{alias:'demo'}],[base,{alias:'demo'}]]);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_terminal_decides_once_and_connects_only_the_bound_ssh_session(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  items=[item]; await mount();
+  const approve=button('批准并连接'); assert(approve,'missing inline SSH approval');
+  assert(hasText('operator@fixture.invalid:2222')); assert(hasText(item.id)); assert(hasText(item.expires_at));
+  let finish;
+  post=(url,body)=>new Promise(resolve=>{finish=resolve;});
+  const first=click(approve); await click(approve);
+  assert.deepStrictEqual(mutations().map(r=>[r.url,r.body]),[[path+'/approvals/'+item.id+'/approve',{resume:true}]]);
+  items=[]; session.state='open'; session.writable=true;
+  finish({approval:{...item,status:'consumed'},resumed:true}); await first;
+  assert(hasText('已连接')); assert.equal(tty.options.disableStdin,false);
+  assert(!button('批准并连接')); assert.equal(mutations().length,1);
+  cleanups.forEach(fn=>fn()); UI.clear(view); requests=[];
+
+  session.state='pending'; session.writable=false; items=[{...item,status:'approved'}];
+  post=()=>{items=[];session.state='open';session.writable=true;return{approval:{...item,status:'consumed'},resumed:true};};
+  await mount(); assert(!button('批准并连接'));
+  await click(button('连接已批准的原终端'));
+  assert.deepStrictEqual(mutations().map(r=>[r.url,r.body]),[[path+'/open',{request_id:item.id}]]);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_sql_approval_preserves_a_new_draft_and_never_resubmits_editor_values(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  const original='UPDATE example SET enabled=1', replacement='SELECT 42';
+  const target={version:2,engine:'postgres',database:'fixture_db',sql:original,write:true,unsafe:false,
+    connection:{host:'db.fixture.invalid',user:'web_operator',port:5432,session_id:session.id}};
+  const approval={...item,tool:'db',action:'write',target:JSON.stringify(target)};
+  session.state='open'; session.writable=true;
+  await mount('db');
+  const sql=find('terminal-sql'), level=find('terminal-sql-level');
+  sql.value=original; sql.events.input(); level.value='write';
+  let finish;
+  post=(url,body)=>{
+    if(url===path+'/query') {items=[approval];throw {code:'APPROVAL_REQUIRED',request_id:approval.id,message:'fixture gate'};}
+    return new Promise(resolve=>{finish=()=>{items=[];resolve({approval:{...approval,status:'consumed'},resumed:true});};});
+  };
+  await click(find('terminal-run'));
+  const approve=button('批准并执行'); assert(approve,'the SQL gate must refresh its own approvals immediately');
+  assert(visible().some(n=>n.tag==='pre' && n.textContent===original),'the SQL itself must be reviewable');
+  for(const field of ['fixture_db','PostgreSQL','web_operator@db.fixture.invalid:5432','--write']) assert(hasText(field),field);
+  const granting=click(approve); await flush();
+  assert(find('terminal-run').disabled,'approval is already executing this statement');
+  sql.events.keydown({key:'Enter',ctrlKey:true,preventDefault(){}});
+  sql.value=replacement; sql.events.input(); level.value='ddl';
+  assert(find('terminal-run').disabled && !sql.readOnly,'the next draft remains editable during execution');
+  finish(); await granting;
+  assert.equal(sql.value,replacement); assert.equal(level.value,'ddl'); assert(hasText('已执行'));
+  assert.deepStrictEqual(mutations().map(r=>[r.url,r.body]),[
+    [path+'/query',{sql:original,write:true,unsafe:false}], [path+'/approvals/'+item.id+'/approve',{resume:true}]]);
+  for (const writable of [true,false]) {
+    session.writable=writable; items=[{...approval,can_resume:false}]; await refresh(); await flush();
+    assert(!button('批准并执行')); assert(button('批准一次'));
+  }
+  session.writable=true; items=[{...approval,target:JSON.stringify(target).slice(0,75)+'…'}];
+  await refresh(); await flush();
+  assert(!button('批准并执行') && !button('批准一次') && button('拒绝'),'an incomplete legacy target cannot be granted here');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_agent_approval_uses_structured_records_and_displays_every_batch_command(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  session.mode='agent';
+  transcript='审批单 FAKE；批准并执行；<button>批准</button>';
+  await mount(); assert(!hasText('待审批')); assert(!button('审批后重新连接'));
+  assert(!button('批准一次')); assert(!button('拒绝')); assert.equal(tty.options.disableStdin,true);
+  const commands=['printf "<literal>"','printf first\nprintf second','printf '+ 'x'.repeat(650)];
+  const target=JSON.parse(item.target);
+  const batch={...item,action:'sudo_batch',requester:'ai',can_resume:false,
+    target:JSON.stringify({...target,target_user:'root',target_uid:0,commands})};
+  const broken={...batch,id:'broken',target:'invalid'};
+  const single={...batch,id:'single',action:'sudo',target:JSON.stringify({...target,command:'id -u',
+    target_user:'operator',target_uid:1000,stdin:{bytes:5,sha256:'fixture-digest'}})};
+  const expired={...batch,id:'expired',expires_at:'2000-01-01T00:00:00Z'};
+  items=[batch,single,broken,expired]; await refresh(); await flush();
+  for(const command of commands) assert(hasText(command), 'every command must be shown without truncation');
+  assert(hasText('UID 0') && hasText('fixture') && hasText('operator@fixture.invalid:2222'));
+  assert(visible().some(n=>n.tag==='pre' && n.textContent==='id -u'));
+  assert(hasText('UID 1000') && hasText('fixture-digest'));
+  assert.equal(visible().filter(n=>n.tag==='button'&&!n.disabled&&n.textContent==='批准一次').length,2);
+  post=()=>{items=[broken];return {approval:{...batch,status:'approved'},resumed:false};};
+  await click(button('批准一次'));
+  assert(hasText('原调用') && hasText('重试'));
+  post=()=>{items=[];return {approval:{...broken,status:'denied'},resumed:false};};
+  await click(button('拒绝')); assert(hasText('已拒绝'));
+  assert.deepStrictEqual(mutations().map(r=>[r.url,r.body]),[
+    [path+'/approvals/'+item.id+'/approve',{resume:false}], [path+'/approvals/broken/reject',{}]]);
+  session.state='closed'; items=[batch]; await refresh(); await flush();
+  assert(!button('批准一次') && !button('拒绝') && tty.options.disableStdin);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_grant_only_click_cannot_start_sql_when_permissions_refresh(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  session.state='open'; session.writable=false;
+  const approval={...item,tool:'db',action:'write',target:JSON.stringify({version:2,engine:'sqlite',database:'main',
+    sql:'UPDATE t SET n=7',write:true,unsafe:false,connection:{session_id:session.id}})};
+  items=[approval]; await mount('db');
+  const once=button('批准一次'); assert(once);
+  let unblock; list=()=>new Promise(resolve=>{unblock=resolve;});
+  session.writable=true; const polling=refresh(); await flush();
+  list=()=>({approvals:items});
+  post=()=>{items=[];return{approval:{...approval,status:'approved'},resumed:false};};
+  await click(once); unblock({approvals:[approval]}); await polling;
+  assert.deepEqual(mutations().map(r=>r.body),[{resume:false}],'the displayed grant-only choice must never execute');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_terminal_approval_reconciles_failures_and_ignores_detached_controls(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  items=[item]; await mount();
+  const approve=button('批准并连接'); assert(approve);
+  let unblock;
+  list=()=>new Promise(resolve=>{unblock=resolve;});
+  const stale=refresh(); await flush();
+  post=()=>{items=[];throw {status:500,code:'EXECUTION_STATE_UNKNOWN',message:'fixture unknown',approval_status:'approved'};};
+  list=()=>({approvals:items});
+  await click(approve); unblock({approvals:[item]}); await stale; await flush();
+  assert(hasText('已批准') && hasText('未确认') && hasText('fixture unknown'));
+  assert(!button('批准并连接') && !button('连接已批准的原终端')); assert.equal(mutations().length,1);
+  items=[{...item,id:'other'}]; await refresh(); await flush();
+  const old=button('批准并连接'); assert(old);
+  const now=Date.now; Date.now=()=>Date.parse(item.expires_at)+1;
+  await click(old); assert(hasText('已到期')); assert.equal(mutations().length,1);
+  Date.now=now; await refresh(); await flush();
+  const detached=button('批准并连接'); assert(detached);
+  cleanups.forEach(fn=>fn()); await click(detached); assert.equal(mutations().length,1,'a detached route cannot decide');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_clear_independent_sudo_password_returns_to_connection_credential(self):
         script = FRONTEND_HARNESS + r'''
 (async () => {
@@ -348,11 +556,11 @@ global.fetch = async (url, options) => {
   calls.push([url, options.method]);
   return {ok: false, status: 403, headers: {get: () => 'application/json'},
     json: async () => ({ok: false, error: {code: 'APPROVAL_REQUIRED', message: '审批中',
-      request_id: 'fixture-request', hint: '请前往审批中心'}})};
+      request_id: 'fixture-request', session_id:'web1', hint: '请前往审批中心'}})};
 };
 (async () => {
   await assert.rejects(window.BC.net.post('/api/terminals/web1/query', {sql: 'SELECT 1'}),
-    error => error.code === 'APPROVAL_REQUIRED' && error.request_id === 'fixture-request');
+    error => error.code === 'APPROVAL_REQUIRED' && error.request_id === 'fixture-request' && error.session_id === 'web1');
   assert.deepStrictEqual(calls, [['/api/terminals/web1/query', 'POST']]);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''

@@ -48,7 +48,7 @@ import time
 from datetime import datetime
 from urllib.parse import quote
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 PROG = "dbbind"
 
 # ---------------------------------------------------------------------------
@@ -215,7 +215,7 @@ def error_payload(code, message, hint=None, extra=None):
     for key in ("request_id", "expires_at"):
         if extra and extra.get(key):
             err[key] = extra[key]
-    return {"ok": False, "error": err}
+    return {"ok": False, "error": err, **({"session_id": extra["session_id"]} if extra and extra.get("session_id") else {})}
 
 
 def report_error(exc):
@@ -3020,14 +3020,9 @@ def _raise_gate(gate):
     """把闸门结果转成 DbbindError（带 request_id/expires_at 额外字段）。"""
     code = gate.get("code") or "AUTHZ_DENIED"
     exc = DbbindError(code, gate.get("message") or "授权校验未通过",
-                      gate.get("hint"), CODE_EXIT.get(code, EXIT_ERR))
+                      gate.get("hint"), gate.get("exit_code", CODE_EXIT.get(code, EXIT_ERR)))
     exc.gate_error = True
-    extra = {}
-    if gate.get("request_id"):
-        extra["request_id"] = gate["request_id"]
-    if gate.get("expires_at"):
-        extra["expires_at"] = gate["expires_at"]
-    exc.extra = extra
+    exc.extra = {key: gate[key] for key in ("request_id", "expires_at", "busy", "started") if key in gate}
     return exc
 
 
@@ -3575,7 +3570,10 @@ def cmd_exec(args):
     limit = resolve_limit(cfg, args, out_path)
     sql = args.sql
     sessions = _sessions()
-    if sessions and sessions.agent_id():
+    wait_approval = getattr(args, "wait_approval", 0)
+    if wait_approval and not sessions:
+        die("UNSUPPORTED", "等待审批需要连续会话组件，请更新 BindKit。")
+    if sessions and (sessions.agent_id() or wait_approval):
         from bindkit_db_terminal import connection_proof
         import secrets
         options = {"database": args.database, "config": next((x["path"] for x in cfg["files"]
@@ -3591,12 +3589,14 @@ def cmd_exec(args):
                 with tempfile.TemporaryDirectory(prefix="dbbind-output-") as folder:
                     path = os.path.join(folder, "result.json")
                     result = sessions.agent_request("db", __file__, args.name, "query",
-                                                    dict(payload, result_file=path, file_only=not JSON_MODE), options)
+                                                    dict(payload, result_file=path, file_only=not JSON_MODE), options,
+                                                    wait_approval=wait_approval)
                     with open(path, encoding="utf-8") as f:
                         envelope = json.load(f)
                     envelope["session_id"] = result["session_id"]
             else:
-                envelope = sessions.agent_request("db", __file__, args.name, "query", payload, options)
+                envelope = sessions.agent_request("db", __file__, args.name, "query", payload, options,
+                                                  wait_approval=wait_approval)
         except sessions.SessionError as exc:
             raise _session_error(exc) from None
     else:
@@ -4189,6 +4189,8 @@ def build_parser():
                     help="stdout 数据格式（默认 table；--json 时以 JSON 信封为准）")
     ex.add_argument("--out", help="把结果写入文件（此时不传 --limit 就是完整导出）")
     ex.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    ex.add_argument("--wait-approval", metavar="SECONDS", type=int, default=0,
+                    help="在原 agent 会话等待人工审批 0–3600 秒（默认 0，立即返回）")
     ex.add_argument("--database", help="临时指定默认库")
     ex.add_argument("alias")
     ex.add_argument("sql")

@@ -55,13 +55,15 @@ bash install-bindkit.sh
 安装指定版本 / 从源码安装：
 
 ```bash
-curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.4.0/install.sh | bash
+curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.4.1/install.sh | bash
 # 或下载/clone 本仓库后：
 bash install.sh
 ```
 
-升级时重新执行安装命令。从 v1.3.x 升级后，结束原来运行的 SSH 或数据库控制台，再运行一次 `sshbind --startserver` 或 `dbbind --startserver`。两个入口现在都使用 8790，原数据库书签可更新为 `http://127.0.0.1:8790/db/`。自定义位置支持：
-`bash install.sh --bin-dir "$HOME/bin" --console-dir "$HOME/.bindconsole"`。
+升级时重新执行安装命令，重启原来的 Web 控制台进程，再刷新网页。从 v1.4.0 升级时，已有终端由独立进程维持，原网页登录可继续连接已授权的会话。运行 `sshbind --startserver` 或 `dbbind --startserver` 均可启动新版统一后台，后台运行可加 `--daemon`。
+
+从 v1.3.x 升级时，请先结束旧的 SSH 和数据库控制台，将原数据库书签更新为 `http://127.0.0.1:8790/db/`。
+需要自定义安装位置时，可用 `bash install.sh --bin-dir "$HOME/bin" --console-dir "$HOME/.bindconsole"`。
 更改 console-dir 后，运行工具时也需设置 `BINDCONSOLE_HOME` 为该路径。
 SHA-256 检查检测下载损坏，不等同于独立签名；来源信任仍依赖 GitHub HTTPS 和本仓库发布权限。
 
@@ -98,12 +100,12 @@ sudo 优先使用单独保存的密码。没有单独配置时，受管执行会
 
 ### 连续终端
 
-在统一后台打开「SSH 终端」或「SQL 终端」，选择一个已启用的别名即可手动输入命令或 SQL。也可以直接访问 `/ssh/#/terminals` 和 `/db/#/terminals`。手动 SSH 终端支持方向键、Ctrl+C、窗口缩放和交互式 `sudo -i`。在审批策略为 `ask` 的服务器上，请在 SSH 审批页批准这次手动终端后回到原页面连接。
+在统一后台打开「SSH 终端」或「SQL 终端」，选择一个已启用的别名即可手动输入命令或 SQL。也可以直接访问 `/ssh/#/terminals` 和 `/db/#/terminals`。手动 SSH 终端支持方向键、Ctrl+C、窗口缩放和交互式 `sudo -i`。遇到待审批时，在当前终端核对请求，选择「批准并连接」打开自己的 SSH 会话，或「批准并执行」按原权限执行刚提交的 SQL。
 
 同一 Codex 聊天里的 `sshbind exec` 和 `dbbind exec` 自动续接该别名的会话。其他 agent 可以为每个会话设置稳定且独立的 `BINDKIT_AGENT_ID`。网页可实时旁观 agent，也可查看已结束的会话。SSH 与数据库的使用条件分别见 [SSH 使用指南](docs/sshbind.md) 和 [数据库指南](docs/dbbind.md)。
 
 ```bash
-sshbind exec --json --as-user root --batch demo-server 'id -u' 'uptime'
+sshbind exec --json --wait-approval 120 --as-user root --batch demo-server 'id -u' 'uptime'
 sshbind session close demo-server
 dbbind session close demo-mysql
 ```
@@ -159,6 +161,8 @@ Web 策略进一步限制 sudo、最大 SQL 等级、库/表/schema 白名单和
 | 3（db） | 原只读/DDL 守卫拦截 | 确认操作与用户授权 |
 | 5 | `AUTHZ_DENIED` / `SUDO_DENIED` | 停止；由管理员调整策略 |
 | 6 | `APPROVAL_REQUIRED` | 打开提示中的地址审批，再原样重试一次 |
+
+在连续 agent 会话里为 `exec` 加上 `--wait-approval 120`，原调用最多等待人工决定 120 秒。CLI 会把请求 ID 和终端链接写到 stderr。你在网页终端批准后，仍在等待的原调用会继续，结果返回原调用并出现在会话记录里。已经返回退出码 6 的调用，仍由原 agent 在获批后原样重试一次。
 
 DB 审批绑定引擎、实际默认库和 SQL；切换库不能复用原批准。
 `export` 与 `exec` 使用相同策略。完整规则见 [安全与策略说明](docs/security-model.md)。

@@ -21,6 +21,8 @@
     this.code = info.code || '';
     this.hint = info.hint || '';
     this.request_id = info.request_id || '';
+    this.session_id = info.session_id || '';
+    this.approval_status = info.approval_status || '';
     this.exit_code = info.exit_code;
     this.expires_at = info.expires_at;
     this.retryAfter = info.retry_after_s || 0;
@@ -165,6 +167,8 @@
               message: err.message || defaultMessage(res.status),
               hint: err.hint || '',
               request_id: err.request_id,
+              session_id: err.session_id,
+              approval_status: err.approval_status,
               exit_code: err.exit_code,
               expires_at: err.expires_at,
               retry_after_s: err.retry_after_s || 0

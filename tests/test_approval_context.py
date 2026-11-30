@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -165,6 +166,110 @@ class ApprovalContextTests(unittest.TestCase):
             blocked = self.gate()
             self.assertEqual(blocked['decision'], 'deny')
         self.assertEqual(self.p.get_approval('ssh', first['request_id'])['status'], 'pending')
+
+    def test_waited_approval_is_human_once_and_bound_to_the_exact_request(self):
+        ctx = dict(self.context, session_id='worker-sid')
+        first = self.gate('id', ctx)
+        self.assertEqual(self.p.get_approval('ssh', first['request_id']).get('session_id'), 'worker-sid')
+        with self.p.terminal_approval_request(waiting=True):
+            waiting = self.gate('id', ctx)
+        rid = waiting['request_id']
+        self.assertEqual(rid, first['request_id'])
+        self.assertTrue(waiting['human_only'])
+        with self.assertRaises(ValueError):
+            self.p.approve('ssh', rid, decided_by='ai')
+        self.assertEqual(self.p.approve('ssh', rid, consumes=5)['consumes_left'], 1)
+        another = self.gate('pwd', ctx)
+        self.approve(another)
+        with self.p.terminal_approval_request(waiting=True, expected=rid):
+            mismatch = self.gate('pwd', ctx)
+            self.assertEqual(mismatch['code'], 'APPROVAL_CHANGED')
+            self.assertEqual(self.p.get_approval('ssh', another['request_id'])['status'], 'approved')
+            allowed = self.gate('id', ctx)
+            self.assertEqual(allowed['consumed_approval'], rid)
+            self.p.finish_approval('ssh', rid, allowed['approval_lease'], started=True)
+            self.assertEqual(self.gate('id', ctx)['code'], 'APPROVAL_CONSUMED')
+
+    def test_terminal_decisions_reject_expired_misbound_and_plain_text_requests(self):
+        ctx = dict(self.context, session_id='original')
+        rid = self.gate('id', ctx)['request_id']
+        row = self.p.get_approval('ssh', rid)
+        self.assertEqual(row.get('session_id'), 'original')
+        for sid, alias in [('different', 'demo'), ('original', 'other')]:
+            with self.subTest(sid=sid, alias=alias), self.assertRaises(ValueError):
+                self.p.decide_terminal_approval('ssh', rid, sid, alias, True)
+        self.assertEqual(self.p.get_approval('ssh', rid)['status'], 'pending')
+        plain = dict(row, session_id=None, target='original')
+        self.assertFalse(self.p.approval_matches_session(plain, 'ssh', 'demo', 'original'))
+        self.assertFalse(self.p.approval_matches_session(dict(row, session_id='wrong'), 'ssh', 'demo', 'wrong'))
+        self.p._save_approval('ssh', dict(row, expires_at=self.p._iso(self.p._now() - self.p.timedelta(seconds=2))))
+        with self.assertRaises(ValueError):
+            self.p.decide_terminal_approval('ssh', rid, 'original', 'demo', True)
+
+    def test_session_sql_review_masks_literals_and_shows_the_entire_statement(self):
+        self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        sql = ("UPDATE items SET password='private-fixture' WHERE tenant='school-a' /* " + 'detail ' * 120
+               + '*/ AND id=718 AND enabled=1')
+        result = self.p.gate_db('demo', sql, 'sqlite', 'main', requested_write=True,
+            context={'operation': 'exec', 'connection': {'session_id': 'database-worker'}})
+        row = self.p.get_approval('db', result['request_id'])
+        self.assertNotIn('private-fixture', row['target'])
+        self.assertIn("WHERE tenant='school-a'", row['target'])
+        self.assertIn('AND id=718 AND enabled=1', row['target'])
+        target = json.loads(row['target'])
+        self.assertEqual((target['write'], target['unsafe']), (True, False))
+        self.assertLessEqual(len(self.p.read_audit('db')[0]['target']), self.p.TARGET_TRUNCATE + 1)
+        self.p._save_approval('db', dict(row, target=row['target'].replace('718', '111')))
+        with self.assertRaises(ValueError):
+            self.p.decide_terminal_approval('db', row['id'], 'database-worker', 'demo', True)
+
+    def test_denied_sql_resume_does_not_copy_credential_literals_into_audit(self):
+        self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        sql = "INSERT INTO items(password) VALUES ('private-audit-fixture')"
+        args = {'requested_write': True, 'context': {'operation': 'exec', 'connection': {'session_id': 'db-worker'}}}
+        rid = self.p.gate_db('demo', sql, 'sqlite', 'main', **args)['request_id']
+        self.p.decide_terminal_approval('db', rid, 'db-worker', 'demo', True)
+        self.p.write_policy('db', {'defaults': {'max_level': 'read'}})
+        with self.p.terminal_approval_request(expected=rid):
+            self.assertEqual(self.p.gate_db('demo', sql, 'sqlite', 'main', **args)['decision'], 'deny')
+        self.assertNotIn('private-audit-fixture', json.dumps(self.p.read_audit('db')))
+
+    def test_credential_column_inserts_mask_separate_values_in_review_and_audit(self):
+        self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        for name, value in [('api_key', "'mock-api-value'"), ('"api-key"', "'mock-hyphenated'"), ('pwd', '83471692')]:
+            with self.subTest(name=name):
+                sql = 'INSERT INTO accounts(%s) VALUES (%s)' % (name, value)
+                gate = self.p.gate_db('demo', sql, 'sqlite', 'main', True,
+                    context={'operation': 'exec', 'connection': {'session_id': 'db-worker'}})
+                rec = self.p.get_approval('db', gate['request_id'])
+                self.assertNotIn(value.strip("'"), rec['target'])
+                self.assertNotIn(value.strip("'"), json.dumps(self.p.read_audit('db')))
+                self.p.decide_terminal_approval('db', rec['id'], 'db-worker', 'demo', True)
+
+    def test_invalid_deadlines_cannot_be_approved_or_consumed(self):
+        with patch.object(sys, 'path', [str(ROOT / 'bindconsole'), *sys.path]):
+            from bindkit_console import ApprovalStore
+        for command, expiry in [('id -u', None), ('id -g', 'unparseable')]:
+            with self.subTest(expiry=expiry):
+                ctx = dict(self.context, session_id='worker-sid')
+                with self.p.terminal_approval_request(waiting=True):
+                    rid = self.gate(command, ctx)['request_id']
+                row = self.p.get_approval('ssh', rid)
+                corrupt = dict(row)
+                if expiry is None:
+                    del corrupt['expires_at']
+                else:
+                    corrupt['expires_at'] = expiry
+                self.p._save_approval('ssh', corrupt)
+                with self.assertRaises(ValueError):
+                    self.p.decide_terminal_approval('ssh', rid, 'worker-sid', 'demo', True)
+                self.p._save_approval('ssh', dict(corrupt, status='approved', decided_by='web'))
+                with self.p.terminal_approval_request(waiting=True, expected=rid):
+                    self.assertEqual(self.gate(command, ctx)['code'], 'APPROVAL_EXPIRED')
+                self.assertEqual(self.p.get_approval('ssh', rid)['status'], 'expired')
+                self.assertIs(ApprovalStore.public(row).get('human_only'), True)
+        normal = self.p.get_approval('ssh', self.gate()['request_id'])
+        self.assertIs(ApprovalStore.public(normal).get('human_only'), False)
 
     def test_ai_compare_and_set_rejects_stale_request_or_policy(self):
         first = self.gate()

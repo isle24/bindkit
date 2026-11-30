@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.1 — 2026-11-30
+
+- Review and decide a pending request directly in its SSH or SQL terminal. A single approval can open the operator's SSH terminal or submit the original SQL statement with its original permission flags.
+- An agent can use `--wait-approval SECONDS` to continue its original call after a human approves it. The CLI prints the request ID and terminal link while waiting. A caller that has already returned can retry the approved operation once.
+
 ## v1.4.0 — 2026-11-30
 
 - Start both tools on a single local address with either `sshbind --startserver` or `dbbind --startserver`. Sign in once to reach SSH terminals, SQL queries and the corresponding approval pages.

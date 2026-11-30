@@ -163,6 +163,79 @@ class UnifiedInstallTests(unittest.TestCase):
         self.command(ROOT / 'install.sh')
         self.exercise('ssh', self.bin / 'sshbind')
 
+    def test_terminal_approval_resumes_the_web_query_or_its_waiting_agent_once(self):
+        self.command(ROOT / 'install.sh')
+        database = self.home / 'notebook.sqlite'
+        with closing(sqlite3.connect(database)) as db:
+            db.execute('CREATE TABLE entries(origin TEXT)')
+        (self.home / '.dbbind.json').write_text(json.dumps({'databases': {
+            'notebook': {'engine': 'sqlite', 'file': str(database), 'read_only': False}}}))
+        (self.home / '.dbbind/policy.json').write_text(json.dumps({'version': 1, 'defaults': {
+            'max_level': 'write', 'approval': {'write': True}}}))
+        self.start_console('ssh', self.home, self.loopback_port())
+        self.login('ssh')
+        base = '/db/api/terminals'
+        web = self.api(base, {'alias': 'notebook'})['id']
+        self.addCleanup(self.api, f'{base}/{web}/close', {})
+
+        def entries():
+            with closing(sqlite3.connect(database)) as db:
+                return [row[0] for row in db.execute('SELECT origin FROM entries ORDER BY rowid')]
+
+        first = self.api(f'{base}/{web}/query', {
+            'sql': "INSERT INTO entries VALUES ('manual')", 'write': True}, status=409)
+        self.assertEqual(first['code'], 'APPROVAL_REQUIRED')
+        approval, = self.api(f'{base}/{web}/approvals')['approvals']
+        self.assertEqual(approval['id'], first['request_id'])
+        self.assertTrue(approval['can_resume'])
+        decision = f"{base}/{web}/approvals/{approval['id']}/approve"
+        self.assertEqual(self.api(decision, {'resume': True}, status=403, csrf=False)['code'], 'CSRF_MISSING')
+        self.assertEqual(entries(), [])
+        self.assertTrue(self.api(decision, {'resume': True})['resumed'])
+        self.assertEqual(entries(), ['manual'])
+
+        self.env['BINDKIT_AGENT_ID'] = 'waiting-test-agent'
+        cli = self.bin / 'dbbind'
+        agent = json.loads(self.command(cli, 'exec', '--json', 'notebook', 'SELECT 1'))['session_id']
+        self.addCleanup(self.command, cli, 'session', 'close', 'notebook')
+        agent_page = f'{base}/{agent}/approvals'
+        argv = [cli, 'exec', '--json', '--write', '--wait-approval', '20',
+                'notebook', "INSERT INTO entries VALUES ('agent')"]
+        with subprocess.Popen(argv, env=self.env, cwd=self.home, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as caller:
+            try:
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and caller.poll() is None:
+                    pending = self.api(agent_page)['approvals']
+                    if pending:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail('Agent did not wait for its approval in the terminal')
+                request, = pending
+                self.assertFalse(request['can_resume'])
+                self.assertEqual(entries(), ['manual'])
+                decision = f"{agent_page}/{request['id']}/approve"
+                self.assertFalse(self.api(decision, {'resume': False})['resumed'])
+                out, err = caller.communicate(timeout=8)
+            finally:
+                if caller.poll() is None:
+                    caller.terminate()
+        self.assertEqual(caller.returncode, 0, err)
+        self.assertIn(request['id'], err)
+        self.assertEqual(json.loads(out)['session_id'], agent)
+        self.assertEqual(entries(), ['manual', 'agent'])
+
+        sql = "INSERT INTO entries VALUES ('returned')"
+        argv = [cli, 'exec', '--json', '--write', 'notebook', sql]
+        original = subprocess.run(argv, env=self.env, cwd=self.home, capture_output=True, text=True, timeout=8)
+        self.assertEqual(original.returncode, 6)
+        rid = json.loads(original.stdout)['error']['request_id']
+        self.assertFalse(self.api(f'{agent_page}/{rid}/approve', {'resume': False})['resumed'])
+        self.assertEqual(entries(), ['manual', 'agent'])
+        self.command(*argv)
+        self.assertEqual(entries(), ['manual', 'agent', 'returned'])
+
     def test_restart_in_another_project_opens_its_own_database_for_the_same_alias(self):
         self.command(ROOT / 'install.sh')
         first, second = self.home / 'project-A', self.home / 'project-B'

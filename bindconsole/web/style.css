@@ -895,6 +895,8 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .approval-commands { margin: 6px 0 0; padding-left: 2em; }
 .approval-commands li { margin-top: 4px; }
 .approval-commands pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.55 var(--mono); }
+.approval-binding-detail { margin-top: 8px; color: var(--text-2); font-size: 12px; }
+.approval-binding-detail > summary { cursor: pointer; }
 
 .approval-actions {
   display: flex;
@@ -1165,6 +1167,13 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .terminal-creator .error-banner { margin-top: 10px; }
 .terminal-approval { margin-top: 6px; overflow-wrap: anywhere; }
 .terminal-approval-notice { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.terminal-review-panel, .terminal-decision:not(:empty) { margin: 0 16px 12px; }
+.terminal-review-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.terminal-review-heading h3 { font-size: 14px; }
+.terminal-review-heading a, .terminal-decision { font-size: 12px; }
+.terminal-review-panel .approval-meta, .terminal-decision { overflow-wrap: anywhere; }
+.terminal-review-panel .approval-actions .field-help { flex: 1 1 200px; margin: 0; }
+.terminal-decision a { display: inline-block; margin-top: 4px; }
 .terminal-frame {
   height: clamp(300px, 56vh, 720px); padding: 12px; background: #151922;
   overflow: auto; overscroll-behavior: contain; color-scheme: dark;

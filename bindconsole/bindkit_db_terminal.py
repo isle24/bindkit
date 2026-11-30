@@ -16,12 +16,10 @@ from contextlib import closing
 from urllib.parse import quote
 
 from bindkit_orchestration import connection_context
+from bindkit_policy import SENSITIVE_SQL_COLUMN
 from bindkit_sessions import SessionError
 
 
-_SECRET_COLUMN = re.compile(r'pass(?:word|wd)|secret|token|private.?key|credential', re.I)
-_SQL_LITERAL = re.compile(r"'(?:''|\\.|[^'])*'|" + r'"(?:""|\\.|[^"])*"|'
-                          r'\$(?P<tag>(?:[a-zA-Z_]\w*)?)\$[\s\S]*?\$(?P=tag)\$|\b0x[0-9a-fA-F]+\b')
 _CONTEXT = re.compile(r'\b(?:SET_CONFIG|ATTACH|DETACH|LOAD_EXTENSION|READFILE|WRITEFILE)\b|'
                       r'\bVACUUM\s+(?:\w+\s+)?INTO\b', re.I)
 _CLIENT_WORDS = re.compile(r'(?im)^\s*(?:charset|delimiter|source|system|connect|tee|pager|'
@@ -46,7 +44,7 @@ def _visible_value(db, value):
     if isinstance(value, str):
         return db.redact(value)
     if isinstance(value, dict):
-        return {k: '***' if _SECRET_COLUMN.search(k) else _visible_value(db, v) for k, v in value.items()}
+        return {k: '***' if SENSITIVE_SQL_COLUMN.search(k) else _visible_value(db, v) for k, v in value.items()}
     if isinstance(value, list):
         return [_visible_value(db, v) for v in value]
     return value
@@ -171,9 +169,7 @@ class DatabaseTerminal:
                 self.close()
                 db.die('CONNECTION_CHANGED', '调用方当前的连接配置与会话不同。原会话已关闭，请重新执行。')
             sql = payload['sql']
-            visible = db.redact(sql)
-            if _SECRET_COLUMN.search(visible):
-                visible = _SQL_LITERAL.sub("'***'", visible)
+            visible = policy.redact_sql(sql)
             flag = ' --unsafe' if payload.get('unsafe') else ' --write' if payload.get('write') else ''
             self.output('sql%s> %s' % (flag, visible))
             body, kw = statement(db, sql, rec['engine'])
@@ -223,7 +219,7 @@ class DatabaseTerminal:
                 'duration_ms': int((time.monotonic() - before) * 1000), 'warnings': []}, warnings)
             if columns and not payload.get('file_only'):
                 self.output('\t'.join(db.redact(c) for c in columns))
-                secret_columns = [_SECRET_COLUMN.search(str(c)) is not None for c in columns]
+                secret_columns = [SENSITIVE_SQL_COLUMN.search(str(c)) is not None for c in columns]
                 for i in range(0, len(rows), 128):
                     lines = []
                     for row in rows[i:i + 128]:

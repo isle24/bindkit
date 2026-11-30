@@ -1,11 +1,15 @@
 """Real isolated database connections shared across separate dbbind processes."""
 import base64
+from contextlib import closing
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -40,7 +44,7 @@ class DatabaseSessions(unittest.TestCase):
         policy_spec.loader.exec_module(self.policy)
         self.assertEqual(Path(self.policy.tool_paths('db')['policy']), self.home / '.dbbind/policy.json')
         self.file = self.home / 'fixture.sqlite'
-        with sqlite3.connect(self.file) as db:
+        with closing(sqlite3.connect(self.file)) as db:
             db.executescript('CREATE TABLE items(id); INSERT INTO items VALUES (1),(2),(3);'
                              'CREATE TABLE private(id); CREATE VIEW public_view AS SELECT id FROM private;')
         self.config = self.home / '.dbbind/config.json'
@@ -75,6 +79,115 @@ class DatabaseSessions(unittest.TestCase):
     def query(self, sql, *args, rc=0):
         return self.invoke('exec', '--json', *args, 'fixture', sql, rc=rc)
 
+    def waiting_query(self, sql, *flags, seconds=8):
+        proc = subprocess.Popen([sys.executable, str(CLI), 'exec', '--json', '--wait-approval',
+                                 str(seconds), *flags, 'fixture', sql], cwd=self.home,
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+        self.addCleanup(stop)
+        self.assertTrue(select.select([proc.stderr], [], [], 6)[0], 'waiting CLI must promptly give the approval link')
+        message = proc.stderr.readline()
+        approval = re.search(r'\bapr_[A-Za-z0-9_]+', message)
+        session = re.search(r'/db/#/terminals\?session=([a-f0-9]{32})', message)
+        self.assertIsNotNone(approval, message)
+        self.assertIsNotNone(session, message)
+        self.assertFalse(select.select([proc.stdout], [], [], 0)[0], 'stdout must wait for the final JSON')
+        return proc, approval.group(), session.group(1)
+
+    def test_waiters_resume_one_approved_write_in_the_original_sqlite_session(self):
+        sid = self.query('CREATE TEMP TABLE input AS SELECT 17 AS id', '--unsafe')['session_id']
+        self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        sql = 'INSERT INTO items SELECT id FROM input'
+        first, rid, first_sid = self.waiting_query(sql, '--write', '--timeout', '1')
+        other, other_id, other_sid = self.waiting_query(sql, '--write', '--timeout', '1')
+        self.assertEqual((first_sid, other_sid, other_id), (sid, sid, rid))
+        time.sleep(1.05)  # Approval waiting does not use the one-second query timeout.
+        self.assertIsNone(first.poll())
+        with closing(sqlite3.connect(self.file)) as reader:
+            self.assertEqual(reader.execute('SELECT COUNT(*) FROM items WHERE id=17').fetchone(), (0,))
+        self.policy.approve('db', rid, decided_by='web')
+        replies = [json.loads(proc.communicate(timeout=8)[0]) for proc in (first, other)]
+        self.assertEqual(sorted([first.returncode, other.returncode]), [0, 1], replies)
+        success = next(row for row in replies if row['ok'])
+        failed = next(row for row in replies if not row['ok'])
+        self.assertEqual((success['session_id'], success['affected_rows']), (sid, 1))
+        self.assertEqual(failed['error']['code'], 'APPROVAL_CONSUMED')
+        self.assertEqual(failed['error']['request_id'], rid)
+        self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id=17')['rows'], [[1]])
+
+    def test_wait_timeout_leaves_approved_write_for_explicit_same_session_retry(self):
+        self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        sql = 'INSERT INTO items VALUES (18)'
+        proc, rid, sid = self.waiting_query(sql, '--write', seconds=1)
+        result = json.loads(proc.communicate(timeout=4)[0])
+        self.assertEqual((proc.returncode, result['error']['code'], result['error']['request_id']),
+                         (6, 'APPROVAL_WAIT_TIMEOUT', rid))
+        self.policy.approve('db', rid, decided_by='web')
+        self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id=18')['rows'], [[0]])
+        retry = self.query(sql, '--write')
+        self.assertEqual((retry['session_id'], retry['affected_rows']), (sid, 1))
+        self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id=18')['rows'], [[1]])
+
+    def test_interrupted_waiter_returns_one_result_and_never_runs_from_a_later_approval(self):
+        self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        proc, rid, _ = self.waiting_query('INSERT INTO items VALUES (19)', '--write')
+        proc.send_signal(signal.SIGINT)
+        stdout, _ = proc.communicate(timeout=4)
+        self.assertTrue(stdout.strip(), 'an interrupted --json waiter must return one final response')
+        result = json.loads(stdout)
+        self.assertEqual((proc.returncode, result['error']['code'], result['error']['request_id']),
+                         (130, 'APPROVAL_WAIT_CANCELLED', rid))
+        self.policy.approve('db', rid, decided_by='web')
+        self.assertEqual(self.query('SELECT COUNT(*) FROM items WHERE id=19')['rows'], [[0]])
+
+    def test_wait_denied_expired_and_changed_policy_never_execute_sql(self):
+        policy = {'defaults': {'max_level': 'write', 'approval': {'write': True}}}
+        for index, (decision, expected, rc) in enumerate([('deny', 'APPROVAL_DENIED', 5),
+                ('expire', 'APPROVAL_EXPIRED', 6), ('allow-without-approval', 'APPROVAL_CHANGED', 1),
+                ('close-session', 'TERMINAL_CLOSED', 1)]):
+            with self.subTest(decision=decision):
+                self.policy.write_policy('db', policy)
+                sql = 'INSERT INTO items VALUES (%d)' % (20 + index)
+                proc, rid, sid = self.waiting_query(sql, '--write')
+                if decision == 'deny':
+                    self.policy.reject('db', rid, decided_by='web')
+                elif decision == 'expire':
+                    record = self.policy.get_approval('db', rid)
+                    self.policy._save_approval('db', dict(record, expires_at='2000-01-01T00:00:00+00:00'))
+                elif decision == 'allow-without-approval':
+                    self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': False}}})
+                    self.policy.approve('db', rid, decided_by='web')
+                else:
+                    self.invoke('session', 'close', '--json', 'fixture')
+                result = json.loads(proc.communicate(timeout=6)[0])
+                self.assertEqual((proc.returncode, result['error']['code'], result['error']['request_id']),
+                                 (rc, expected, rid), result)
+        with closing(sqlite3.connect(self.file)) as reader:
+            self.assertEqual(reader.execute('SELECT COUNT(*) FROM items').fetchone(), (3,))
+
+    def test_wait_seconds_bounds_and_stable_agent_identity(self):
+        for value in ('-1', '3601'):
+            with self.subTest(seconds=value):
+                self.query('SELECT 1', '--wait-approval', value, rc=2)
+        with patch.dict(os.environ, {'BINDKIT_AGENT_ID': '', 'CODEX_THREAD_ID': ''}):
+            blocked = self.query('SELECT 1', '--wait-approval', '5', rc=2)
+            self.assertEqual(blocked['error']['code'], 'AGENT_ID_REQUIRED')
+            self.assertIn('BINDKIT_AGENT_ID', blocked['error']['message'])
+            self.assertEqual(self.query('SELECT 1', '--wait-approval', '0')['rows'], [[1]])
+
+    def test_old_active_worker_remains_usable_but_cannot_accept_a_waiting_write(self):
+        sid = self.query('SELECT 1')['session_id']
+        with closing(sqlite3.connect(self.registry.catalog)) as catalog:
+            catalog.execute('DELETE FROM approval_workers WHERE session_id=?', (sid,))
+            catalog.commit()
+        blocked = self.query('INSERT INTO items VALUES (20)', '--write', '--wait-approval', '3', rc=1)
+        self.assertEqual((blocked['error']['code'], blocked['session_id']), ('APPROVAL_WAIT_UNSUPPORTED', sid))
+        check = self.query('SELECT COUNT(*) FROM items')
+        self.assertEqual((check['rows'], check['session_id']), ([[3]], sid))
+
     def test_transaction_survives_cli_calls_and_isolated_observer_sees_committed_rows(self):
         first = self.query('BEGIN', '--unsafe')
         self.assertIn('session_id', first)
@@ -107,7 +220,7 @@ class DatabaseSessions(unittest.TestCase):
     def test_every_statement_checks_policy_and_preserves_approval_exit_and_hint(self):
         self.policy.write_policy('db', {'version': 1, 'defaults': {'max_level': 'write',
             'allowed_tables': ['items', 'public_view'], 'approval': {'write': True}}})
-        self.query('SELECT id FROM items')
+        sid = self.query('SELECT id FROM items')['session_id']
         denied = self.query('SELECT id FROM private', rc=5)
         self.assertEqual(denied['error']['code'], 'AUTHZ_DENIED')
         denied = self.query('SELECT id FROM public_view', rc=5)
@@ -115,9 +228,11 @@ class DatabaseSessions(unittest.TestCase):
         sql = 'UPDATE items SET id=9 WHERE id=1'
         guarded = self.query(sql, rc=3)
         self.assertEqual(guarded['error']['code'], 'READONLY_BLOCKED')
-        ask = self.query(sql, '--write', rc=6)['error']
+        immediate = self.query(sql, '--write', rc=6)
+        self.assertEqual(immediate.get('session_id'), sid)
+        ask = immediate['error']
         self.assertEqual(ask['code'], 'APPROVAL_REQUIRED')
-        self.assertIn('http', ask['hint'])
+        self.assertIn('/db/#/terminals?session=' + sid, ask['hint'])
         self.assertEqual(self.query('SELECT MAX(id) FROM items')['rows'], [[3]])
         self.policy.approve('db', ask['request_id'])
         self.assertEqual(self.query(sql, '--write')['affected_rows'], 1)
@@ -168,6 +283,119 @@ class DatabaseSessions(unittest.TestCase):
         for file in (self.file, moved):
             with sqlite3.connect(file) as db:
                 self.assertEqual(db.execute('SELECT max(id) FROM items').fetchone(), (3,))
+
+    def web_approvals(self):
+        from bindkit_console import ConsoleApp
+        self.policy.write_policy('db', {'version': 1, 'defaults': {'max_level': 'ddl',
+            'approval': {'write': True, 'ddl': True}}})
+        app = ConsoleApp('db', 0, handlers=self.cli.build_console_handlers(), policy=self.policy)
+        app.secret.setup('fixture-console-approval')
+        login = SimpleNamespace(nonce='fixture-browser', expires_at=time.time() + 600)
+        def dispatch(method, path, body=None, browser=login):
+            return web_dispatch(app, browser, method, path, body or {}, {})
+        return dispatch, dispatch('POST', [], {'alias': 'fixture'})['id']
+
+    def test_resume_reruns_the_original_sql_and_flags_once_after_reload(self):
+        from bindkit_console import ConsoleError
+        dispatch, sid = self.web_approvals()
+        sql = "UPDATE items SET id = 'token=original-fixture-value' WHERE id = 1"
+        scoped = [sid, 'approvals']
+        for flags in ({'write': True}, {'unsafe': True}):
+            with self.assertRaises(SessionError) as first:
+                dispatch('POST', [sid, 'query'], dict(sql=sql, **flags))
+            self.assertEqual(first.exception.code, 'APPROVAL_REQUIRED')
+            self.assertEqual(first.exception.details.get('session_id'), sid)
+        listed = dispatch('GET', scoped)['approvals']
+        self.assertEqual(len(listed), 2)
+        self.assertTrue(all(a['can_resume'] for a in listed))
+        self.assertNotIn('original-fixture-value', json.dumps(listed))
+        self.assertNotIn('fingerprint', listed[0])
+        one, two = (a['id'] for a in listed)
+        self.assertEqual(dispatch('POST', scoped + [one, 'reject'])['approval']['status'], 'denied')
+        with self.assertRaises(ConsoleError) as rejected:
+            dispatch('POST', scoped + [one, 'approve'], {'resume': True})
+        self.assertEqual(rejected.exception.status, 409)
+        with self.assertRaises(SessionError) as altered:
+            dispatch('POST', scoped + [two, 'approve'], {'resume': True, 'sql': 'SELECT 99'})
+        self.assertEqual(altered.exception.status, 400)
+        done = dispatch('POST', scoped + [two, 'approve'], {'resume': True})
+        self.assertTrue(done['resumed'])
+        with self.assertRaises(ConsoleError) as repeated:
+            dispatch('POST', scoped + [two, 'approve'], {'resume': True})
+        self.assertEqual(repeated.exception.status, 409)
+        self.assertEqual(dispatch('GET', scoped)['approvals'], [])
+        with closing(sqlite3.connect(self.file)) as db:
+            self.assertEqual(db.execute('SELECT id FROM items ORDER BY rowid').fetchall(),
+                             [('token=original-fixture-value',), (2,), (3,)])
+
+    def test_inline_approval_of_agent_work_requires_the_agent_to_submit(self):
+        dispatch, web_sid = self.web_approvals()
+        sql = 'INSERT INTO items VALUES(44)'
+        err = self.query(sql, '--write', rc=6)['error']
+        row = self.policy.get_approval('db', err['request_id'])
+        self.assertTrue(row.get('session_id'))
+        scoped = [row['session_id'], 'approvals']
+        self.assertEqual(dispatch('GET', [web_sid, 'approvals'])['approvals'], [])
+        self.assertFalse(dispatch('GET', scoped)['approvals'][0]['can_resume'])
+        self.assertFalse(dispatch('POST', scoped + [row['id'], 'approve'], {'resume': True})['resumed'])
+        with closing(sqlite3.connect(self.file)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM items').fetchone(), (3,))
+        self.assertEqual(self.query(sql, '--write')['affected_rows'], 1)
+
+    def test_changed_sql_policy_cannot_turn_a_pending_resume_into_a_direct_write(self):
+        dispatch, sid = self.web_approvals()
+        with self.assertRaises(SessionError) as ask:
+            dispatch('POST', [sid, 'query'], {'sql': 'DELETE FROM items', 'write': True})
+        rid = ask.exception.details['request_id']
+        self.policy.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': False}}})
+        with self.assertRaises(SessionError) as changed:
+            dispatch('POST', [sid, 'approvals', rid, 'approve'], {'resume': True})
+        self.assertEqual(changed.exception.code, 'APPROVAL_CHANGED')
+        self.assertEqual(changed.exception.details['approval_status'], 'approved')
+        self.assertTrue(any(event['decision'] == 'deny' and event['request_id'] == rid
+                            for event in self.policy.read_audit('db')))
+        with closing(sqlite3.connect(self.file)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM items').fetchone(), (3,))
+
+    def test_web_resume_rechecks_the_current_database_proof(self):
+        self.configure({'engine': 'sqlite', 'file': '${WEB_APPROVAL_FILE}'})
+        moved = self.home / 'other-file.sqlite'
+        shutil.copyfile(self.file, moved)
+        with patch.dict(os.environ, {'WEB_APPROVAL_FILE': str(self.file)}):
+            dispatch, sid = self.web_approvals()
+            with self.assertRaises(SessionError) as ask:
+                dispatch('POST', [sid, 'query'], {'sql': 'DELETE FROM items', 'write': True})
+        rid = ask.exception.details['request_id']
+        with patch.dict(os.environ, {'WEB_APPROVAL_FILE': str(moved)}):
+            self.assertFalse(dispatch('GET', [sid, 'approvals'])['approvals'][0]['can_resume'])
+            with self.assertRaises(SessionError) as changed:
+                dispatch('POST', [sid, 'approvals', rid, 'approve'], {'resume': True})
+            self.assertEqual(changed.exception.code, 'CONNECTION_CHANGED')
+        self.assertEqual(self.policy.get_approval('db', rid)['status'], 'pending')
+        for path in (self.file, moved):
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM items').fetchone(), (3,))
+
+    def test_saved_decision_with_a_lost_query_response_never_runs_again(self):
+        from bindkit_console import ConsoleError
+        dispatch, sid = self.web_approvals()
+        with self.assertRaises(SessionError) as ask:
+            dispatch('POST', [sid, 'query'], {'sql': 'INSERT INTO items VALUES (88)', 'write': True})
+        rid = ask.exception.details['request_id']
+        original = Registry.request
+        def lose_response(registry, *args, **kwargs):
+            original(registry, *args, **kwargs)
+            raise SessionError('TIMEOUT', 'SQL 客户端响应超时，请核对执行结果。', 504)
+        path = [sid, 'approvals', rid, 'approve']
+        with patch.object(Registry, 'request', lose_response), self.assertRaises(SessionError) as lost:
+            dispatch('POST', path, {'resume': True})
+        self.assertEqual(lost.exception.code, 'EXECUTION_STATE_UNKNOWN')
+        self.assertEqual(lost.exception.details['approval_status'], 'approved')
+        with self.assertRaises(ConsoleError) as repeated:
+            dispatch('POST', path, {'resume': True})
+        self.assertEqual(repeated.exception.status, 409)
+        with closing(sqlite3.connect(self.file)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM items WHERE id=88').fetchone(), (1,))
 
     def test_table_column_lists_keep_the_policy_target_while_from_functions_do_not(self):
         for sql in ('INSERT INTO private(id) VALUES(1)', 'CREATE TABLE private(id int)'):

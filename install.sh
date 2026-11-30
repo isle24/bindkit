@@ -20,7 +20,7 @@ import tarfile
 import tempfile
 import urllib.request
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 REPOSITORY = 'isle24/bindkit'
 
 

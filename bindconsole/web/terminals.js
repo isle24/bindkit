@@ -7,7 +7,7 @@
   const net = BC.net;
   const base = '/api/terminals';
   const opening = new Set();
-  const stateLabels = { open: '进行中', pending: '待审批', closed: '已结束' };
+  const stateLabels = { open: '进行中', pending: '准备中', closed: '已结束' };
   const sessionLink = id => '#/terminals?session=' + encodeURIComponent(id);
   const approvalLink = () => UI.el('a', { href: '#/approvals', target: '_blank', rel: 'noopener', text: '前往审批中心' });
   const createdTime = item => UI.fmtDateTime(new Date(item.created_at * 1000).toISOString());
@@ -19,7 +19,7 @@
       const detail = UI.el('div', { 'class': 'terminal-approval' }, [approvalLink()]);
       if (error.request_id) detail.appendChild(UI.el('span', { text: '审批单 ' + error.request_id }));
       container.appendChild(UI.el('div', { 'class': 'warn-banner terminal-approval-notice' }, [
-        UI.el('strong', { text: error.message }), UI.el('div', { text: '审批通过后，返回此页再次提交原操作。' }), detail
+        UI.el('strong', { text: error.message }), UI.el('div', { text: '可在审批中心核对这条请求和处理状态。' }), detail
       ]));
     } else container.appendChild(UI.errorBanner(error));
   }
@@ -30,18 +30,24 @@
     const label = button.textContent;
     button.disabled = true;
     button.textContent = '连接中…';
+    let id;
     try {
-      const session = await net.post(base, { alias });
-      if (!BC.app.isCurrent(ctx.epoch)) return;
-      const hash = sessionLink(session.id);
-      if (hash === location.hash) BC.app.reload();
-      else BC.app.navigate(hash);
+      id = (await net.post(base, { alias })).id;
     } catch (error) {
-      if (BC.app.isCurrent(ctx.epoch)) onError(error);
+      if (error.code === 'APPROVAL_REQUIRED' && error.session_id && error.request_id) id = error.session_id;
+      else {
+        if (BC.app.isCurrent(ctx.epoch)) onError(error);
+        return;
+      }
     } finally {
       opening.delete(alias);
       button.disabled = false;
       button.textContent = label;
+    }
+    if (BC.app.isCurrent(ctx.epoch)) {
+      const hash = sessionLink(id);
+      if (hash === location.hash) BC.app.reload();
+      else BC.app.navigate(hash);
     }
   }
 
@@ -154,7 +160,7 @@
         const selected = sessions.find(item => item.id === selectedId);
         if (selected) {
           if (attached) attached.update(selected);
-          else attached = attachTerminal(detail, selected, ssh, ctx, refresh);
+          else attached = attachTerminal(detail, selected, ssh, refresh);
         } else {
           if (attached) { attached.dispose(); attached = null; }
           UI.clear(detail);
@@ -168,12 +174,136 @@
       } finally { refreshing = false; }
     }
     BC.app.registerCleanup(() => { if (attached) attached.dispose(); });
-    BC.app.registerSilentRefresher(refresh);
+    BC.app.registerSilentRefresher(() => Promise.all([refresh(), attached && attached.refreshApprovals()]));
     loadAliases();
     return refresh();
   }
 
-  function attachTerminal(detail, initial, ssh, ctx, refreshList) {
+  function terminalApprovals(path, getSession, ssh, live, refreshSession, setSqlResuming) {
+    const list = UI.el('div', { 'class': 'approval-list' });
+    const panel = UI.el('div', { 'class': 'terminal-review-panel', hidden: true }, [
+      UI.el('div', { 'class': 'terminal-review-heading' }, [UI.el('h3', { text: '会话审批' }), approvalLink()]), list
+    ]);
+    const feedback = UI.el('div', { 'class': 'terminal-decision', role: 'status' });
+    const el = UI.el('section', { 'aria-label': '会话审批' }, [panel, feedback]);
+    const uncertain = new Set();
+    let records = [], snapshot = null, generation = 0, deciding = false;
+
+    function canResume(approval) {
+      const session = getSession();
+      return approval.raw.can_resume === true && session.mode === 'web' &&
+        (ssh ? session.state === 'pending' && approval.action === 'terminal_open' :
+          session.writable === true && session.state === 'open' && !!approval.scope &&
+          typeof approval.scope.write === 'boolean' && typeof approval.scope.unsafe === 'boolean');
+    }
+    function authorHint() {
+      if (getSession().mode === 'agent') return '仍在等待的原调用会继续。若调用已退出，请由原 Agent 重试相同操作。';
+      return ssh ? '请由发起人在原网页登录中连接已批准的终端。' : '请由发起人在原终端按原权限重新提交原 SQL。';
+    }
+    const expired = approval => Date.parse(approval.expiresAt) <= Date.now();
+
+    async function decide(approval, action, resume = false) {
+      if (!live() || deciding || !records.includes(approval) || uncertain.has(approval.id)) return;
+      if (expired(approval)) {
+        UI.clear(feedback);
+        feedback.appendChild(UI.el('p', { text: '审批单 ' + approval.id + ' 已到期。' }));
+        await refresh(); return;
+      }
+      if (getSession().state === 'closed') { await refresh(); return; }
+      if ((resume || action === 'open') && !canResume(approval)) { await refresh(); return; }
+      deciding = true;
+      generation++;
+      if (resume && !ssh) setSqlResuming(true);
+      list.querySelectorAll('button').forEach(btn => { btn.disabled = true; });
+      UI.clear(feedback);
+      feedback.appendChild(UI.el('p', { text: '正在处理审批单 ' + approval.id + '…' }));
+      try {
+        const response = action === 'open'
+          ? await net.post(path + '/open', { request_id: approval.id })
+          : await net.post(path + '/approvals/' + encodeURIComponent(approval.id) + '/' + action, action === 'approve' ? { resume } : {});
+        if (!live()) return;
+        const record = response && response.approval;
+        if (!record || record.id !== approval.id || typeof response.resumed !== 'boolean' || (action === 'open' && !response.resumed) ||
+            (action === 'reject' ? record.status !== 'denied' : !['approved', 'consumed'].includes(record.status))) {
+          throw new Error('没有收到这张审批单的处理结果。');
+        }
+        let message = '已拒绝。';
+        if (action !== 'reject') {
+          message = '已批准。' + (response.resumed ? (ssh ? '原 SSH 终端已连接。' : '原 SQL 已执行，请查看终端输出。') : authorHint());
+        }
+        UI.clear(feedback);
+        feedback.appendChild(UI.el('p', { text: '审批单 ' + approval.id + ' ' + message }));
+      } catch (error) {
+        if (!live()) return;
+        const unknown = !error.status || error.status >= 500 || error.code === 'EXECUTION_STATE_UNKNOWN';
+        if (unknown) uncertain.add(approval.id);
+        const prefix = error.approval_status === 'approved' ? '已批准。' : '';
+        const outcome = unknown ? (prefix ? '原操作结果未确认。' : '处理结果未确认。') : '操作未完成。';
+        UI.clear(feedback);
+        feedback.appendChild(UI.errorBanner({ code: error.code, message: '审批单 ' + approval.id + ' ' + prefix + outcome + error.message,
+          hint: unknown ? '请先核对终端输出与审批记录，避免重复提交。' : error.hint }));
+        feedback.appendChild(approvalLink());
+      } finally {
+        deciding = false;
+        if (live()) {
+          if (resume && !ssh) setSqlResuming(false);
+          records = []; snapshot = null;
+          await Promise.all([refresh(), refreshSession()]);
+        }
+      }
+    }
+
+    function render(approval) {
+      const card = BC.approvals.card(approval, getSession().id);
+      const actions = UI.el('div', { 'class': 'approval-actions' });
+      const resume = canResume(approval);
+      const approved = approval.status === 'approved';
+      const complete = BC.approvals.canApprove(approval, true);
+      let hint = '';
+      if (!uncertain.has(approval.id)) {
+        if (complete) {
+          const label = approved ? '连接已批准的原终端' : (resume ? (ssh ? '批准并连接' : '批准并执行') : '批准一次');
+          actions.appendChild(UI.button({ label, variant: 'primary', small: true, testid: 'terminal-approve-' + approval.id,
+            onClick: () => decide(approval, approved ? 'open' : 'approve', !approved && resume) }));
+          if (!resume) hint = authorHint();
+          else if (!ssh) hint = '按申请时的权限执行原 SQL。';
+        } else if (!approval.scope && !['terminal_open', 'sudo_batch'].includes(approval.action)) hint = '授权目标不完整，请核对审批记录。';
+        if (!approved) actions.appendChild(UI.button({ label: '拒绝', variant: 'danger', small: true,
+          testid: 'terminal-reject-' + approval.id, onClick: () => decide(approval, 'reject') }));
+      } else hint = '处理结果未确认，请核对终端输出与审批记录。';
+      if (hint) actions.appendChild(UI.el('span', { 'class': 'field-help', text: hint }));
+      card.appendChild(actions);
+      list.appendChild(card);
+    }
+
+    async function refresh() {
+      const version = ++generation;
+      if (getSession().state === 'closed') {
+        records = []; snapshot = null; panel.hidden = true; UI.clear(list);
+        return records;
+      }
+      if (!live() || deciding) return records;
+      try {
+        const data = await net.get(path + '/approvals');
+        if (!live() || version !== generation) return records;
+        const next = data.approvals.map(BC.approvals.normalize).filter(approval => !expired(approval) &&
+          (approval.status === 'pending' || (ssh && approval.status === 'approved' && canResume(approval))));
+        const signature = JSON.stringify([next.map(approval => approval.raw), getSession().state, getSession().writable]);
+        if (signature !== snapshot) {
+          records = next; snapshot = signature; panel.hidden = !records.length;
+          UI.clear(list); records.forEach(render);
+        }
+      } catch (error) {
+        if (!live() || version !== generation) return records;
+        records = []; snapshot = null; panel.hidden = false; UI.clear(list);
+        list.appendChild(UI.errorBanner(error, refresh));
+      }
+      return records;
+    }
+    return { el, refresh };
+  }
+
+  function attachTerminal(detail, initial, ssh, refreshList) {
     let session = initial;
     const path = base + '/' + encodeURIComponent(session.id);
     const controller = new AbortController();
@@ -183,8 +313,7 @@
     const access = UI.el('span');
     const end = UI.button({ label: '结束会话', small: true, testid: 'terminal-close' });
     const save = UI.button({ label: '保存完整记录', small: true, testid: 'terminal-download' });
-    const again = UI.button({ label: '审批后重新连接', small: true, testid: 'terminal-retry-open' });
-    const approval = approvalLink();
+    const approvals = terminalApprovals(path, () => session, ssh, live, refreshList, busy => editor.setResuming(busy));
     const messages = UI.el('div', { role: 'status' });
     const streamMessage = UI.el('div', { role: 'status' });
     const host = UI.el('div', { 'class': 'terminal-emulator' });
@@ -194,11 +323,11 @@
     const header = UI.el('div', { 'class': 'terminal-heading' }, [
       UI.el('div', {}, [UI.el('h2', { 'class': 'terminal-title', text: session.alias }),
         UI.el('div', { 'class': 'terminal-info' }, [state, access, UI.el('time', { text: createdTime(session) })])]),
-      UI.el('div', { 'class': 'terminal-tools' }, [approval, again, save, end])
+      UI.el('div', { 'class': 'terminal-tools' }, [save, end])
     ]);
     UI.clear(detail);
-    detail.append(header, messages, streamMessage);
-    const editor = ssh ? null : sqlEditor(detail, path, messages, live);
+    detail.append(header, approvals.el, messages, streamMessage);
+    const editor = ssh ? null : sqlEditor(detail, path, messages, live, approvals.refresh);
     detail.append(frame, UI.el('div', { 'class': 'terminal-foot' }, [help, size]));
 
     const term = new window.Terminal({ cols: session.cols || 80, rows: session.rows || 24,
@@ -235,15 +364,14 @@
       term.options.cursorBlink = canType;
       state.className = 'terminal-state state-' + session.state;
       state.textContent = stateLabels[session.state];
-      access.textContent = session.mode === 'agent' ? 'Agent · 只读' : (owned() ? '手动会话' : '手动 · 只读');
+      access.textContent = session.mode === 'agent' ? 'Agent · 只读' : (owned() || session.state === 'pending' ? '手动会话' : '手动 · 只读');
       end.hidden = !owned();
       save.hidden = session.state !== 'closed';
-      again.hidden = session.mode !== 'web' || session.state !== 'pending';
-      approval.hidden = session.state !== 'pending';
-      help.textContent = session.state === 'closed' ? '历史记录' : (session.state === 'pending' ? '等待审批' :
+      if (session.state === 'closed') approvals.refresh();
+      help.textContent = session.state === 'closed' ? '历史记录' : (session.state === 'pending' ? '会话尚未就绪' :
         (canType ? '可输入命令 · Ctrl+C 中断' : (owned() && ssh && !ready ? '正在同步终端…' : '可选择并复制输出')));
       host.classList.toggle('terminal-fixed-grid', ssh && !owned());
-      if (editor) editor.hidden = !owned();
+      if (editor) editor.el.hidden = !owned();
     }
     async function sendResize() {
       if (resizing) return;
@@ -330,7 +458,7 @@
           if (firstAttach && owned() && document.activeElement === document.body &&
               !window.matchMedia('(pointer: coarse)').matches) {
             if (ssh) term.focus();
-            else editor.querySelector('textarea').focus();
+            else editor.focus();
           }
           firstAttach = false;
         }
@@ -388,11 +516,12 @@
       } catch (error) { if (live()) showError(messages, error); }
       finally { end.disabled = false; }
     });
-    again.addEventListener('click', () => createSession(session.alias, again, ctx, error => showError(messages, error)));
+    approvals.refresh();
     sync();
     fitScreen();
     readOutput();
     return {
+      refreshApprovals: approvals.refresh,
       update(next) {
         if (session.state === 'closed') next.state = 'closed';
         const changed = session.state !== next.state || session.writable !== next.writable;
@@ -407,7 +536,7 @@
     };
   }
 
-  function sqlEditor(detail, path, messages, live) {
+  function sqlEditor(detail, path, messages, live, refreshApprovals) {
     const sql = UI.textareaInput({ rows: 3, testid: 'terminal-sql', placeholder: 'SELECT …' });
     const level = UI.selectInput({ testid: 'terminal-sql-level', value: 'read', options: [
       { value: 'read', label: '只读' }, { value: 'write', label: '允许写入' }, { value: 'ddl', label: '允许 DDL' }
@@ -417,24 +546,36 @@
     const editor = UI.el('div', { 'class': 'terminal-editor' }, [UI.field('SQL 语句', sql),
       UI.el('div', { 'class': 'terminal-editor-actions' }, [UI.el('span', { 'class': 'field-help', text: '每次一条语句 · Ctrl / ⌘ + Enter 执行' }), level, run])]);
     detail.appendChild(editor);
+    let resuming = false;
+    function syncRun() {
+      run.disabled = sql.readOnly || resuming || !sql.value.trim();
+      run.textContent = resuming ? '原 SQL 执行中…' : (sql.readOnly ? '执行中…' : '执行 SQL');
+    }
     async function execute() {
       if (!live() || editor.hidden || run.disabled || !sql.value.trim()) return;
-      run.disabled = true; level.disabled = true; sql.readOnly = true; run.textContent = '执行中…';
+      sql.readOnly = true; level.disabled = true; syncRun();
       UI.clear(messages);
       try {
         await net.post(path + '/query', { sql: sql.value, write: level.value !== 'read', unsafe: level.value === 'ddl' });
         level.value = 'read';
-      } catch (error) { if (live()) showError(messages, error); }
-      finally { run.disabled = !sql.value.trim(); level.disabled = false; sql.readOnly = false; run.textContent = '执行 SQL'; }
+      } catch (error) {
+        if (!live()) return;
+        if (error.code === 'APPROVAL_REQUIRED' && error.request_id) {
+          const records = await refreshApprovals();
+          if (!live() || records.some(approval => approval.id === error.request_id)) return;
+        }
+        showError(messages, error);
+      }
+      finally { level.disabled = false; sql.readOnly = false; syncRun(); }
     }
     run.addEventListener('click', execute);
-    sql.addEventListener('input', () => { if (!sql.readOnly) run.disabled = !sql.value.trim(); });
+    sql.addEventListener('input', syncRun);
     sql.addEventListener('keydown', event => {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.isComposing) {
         event.preventDefault(); if (!event.repeat) execute();
       }
     });
-    return editor;
+    return { el: editor, focus: () => sql.focus(), setResuming(active) { resuming = active; syncRun(); } };
   }
 
   BC.terminals = { openFromRow };

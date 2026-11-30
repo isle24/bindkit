@@ -15,8 +15,12 @@ DDL requires separate explicit authorization and `--unsafe`. Policy limits still
 `export` is also checked; `--database` uses the actual target database. Do not use another alias or client to evade policy.
 
 For rc=5 (`AUTHZ_DENIED` / `SUDO_DENIED`), stop and report the error.
-For rc=6 (`APPROVAL_REQUIRED`), give the user the request ID and approval URL, wait for their decision,
-then retry the identical command once. Do not approve requests or edit policy/approval files yourself.
+For an authorized operation that may need human approval, use `exec --json --wait-approval 120`
+in the same agent session. Give the human the terminal link and request ID printed to stderr.
+Keep the original call alive to receive its result after approval.
+If the call returns rc=6 with `APPROVAL_REQUIRED` or `APPROVAL_WAIT_TIMEOUT`, give the user the
+request ID and approval URL. After they approve, retry the identical command once in the same
+session. An expired request needs a fresh approval. Do not approve requests or edit policy files yourself.
 Managed SSH approvals bind command, connection identity/revision, target user/UID and policy revision.
 DB approvals bind engine, actual default database, SQL, connection identity and policy revision.
 Credential or connection changes invalidate earlier approvals. Never automatically repeat a command
@@ -71,6 +75,8 @@ Start the shared SSH and SQL console with either `sshbind --startserver` or `dbb
 Both open the same service at `http://127.0.0.1:8790/` by default. After login, the user can
 open the SSH terminal at `/ssh/#/terminals` or the SQL editor at `/db/#/terminals`.
 Use the matching SSH or database approval link returned by the CLI when handing a request to the user.
+The human can approve or reject requests in the terminal view. A manual SSH connection or SQL
+statement can resume there. An agent command resumes in its own waiting CLI process.
 Expose LAN only at the user's request, with `--host 0.0.0.0`; close the server after import.
 First-time LAN setup requires the terminal's one-time token. Imported keys under `~/.ssh/sshbind/keys/`
 are persistent credentials, not disposable temporary files.

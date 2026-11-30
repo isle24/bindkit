@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from datetime import datetime
 
 CHUNK = 64 * 1024
 MAX_FRAME = 128 * 1024 * 1024
@@ -77,6 +78,10 @@ class Registry:
             )""")
             db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS active_session
                 ON sessions(tool,alias,mode,owner,scope) WHERE state != 'closed'""")
+            # Keep the v1.4.0 sessions table compatible with already-running clients.
+            # Only opaque request IDs leave the worker; SQL and input stay in its memory.
+            db.execute("""CREATE TABLE IF NOT EXISTS approval_workers (
+                session_id TEXT PRIMARY KEY, pending TEXT NOT NULL DEFAULT '[]')""")
 
     def connect(self):
         db = sqlite3.connect(self.catalog, timeout=10, isolation_level=None)
@@ -102,6 +107,15 @@ class Registry:
 
     def log_path(self, sid):
         return self.root / (sid + '.tty')
+
+    def supports_approval_resume(self, row):
+        with closing(self.connect()) as db:
+            return db.execute('SELECT 1 FROM approval_workers WHERE session_id=?', (row['id'],)).fetchone() is not None
+
+    def pending_approval_ids(self, row):
+        with closing(self.connect()) as db:
+            saved = db.execute('SELECT pending FROM approval_workers WHERE session_id=?', (row['id'],)).fetchone()
+        return set(json.loads(saved['pending'])) if saved else set()
 
     @staticmethod
     def scope(options):
@@ -130,6 +144,7 @@ class Registry:
                     self.log_path(sid).touch(mode=0o600, exist_ok=False)
                     db.execute('INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                                (sid, tool, alias, mode, owner, scope, 'pending', str(path), now, now, 80, 24))
+                    db.execute('INSERT INTO approval_workers(session_id) VALUES (?)', (sid,))
                     env = dict(os.environ, BINDCONSOLE_HOME=str(self.runtime))
                     for key in AGENT_ENV:
                         env.pop(key, None)
@@ -151,6 +166,7 @@ class Registry:
         with closing(self.connect()) as db:
             db.execute("UPDATE sessions SET state='closed',updated_at=? WHERE id=? AND state!='closed'",
                        (time.time(), row['id']))
+            db.execute('DELETE FROM approval_workers WHERE session_id=?', (row['id'],))
 
     def retire_socket(self, row):
         self.mark_closed(row)
@@ -193,7 +209,9 @@ class Registry:
                         pass
                 raise SessionError('EXECUTION_STATE_UNKNOWN', '连接在执行期间中断，请查看终端记录核对执行结果。', 409) from None
         if 'error' in answer:
-            raise SessionError(**answer['error'])
+            exc = SessionError(**answer['error'])
+            exc.details['session_id'] = row['id']
+            raise exc
         return dict(answer['data'], session_id=row['id'])
 
     def output(self, row, offset, wait=0):
@@ -214,13 +232,92 @@ class Registry:
                 'state': row['state'], 'cols': row['cols'], 'rows': row['rows']}
 
 
-def agent_request(tool, cli, alias, action, payload, options=None):
+def agent_request(tool, cli, alias, action, payload, options=None, wait_approval=0):
+    if type(wait_approval) is not int or not 0 <= wait_approval <= 3600:
+        raise SessionError('INVALID_REQUEST', '--wait-approval 必须为 0 到 3600 的整数秒。', details={'exit_code': 2})
     owner = agent_id()
     if not owner:
-        raise SessionError('AGENT_ID_REQUIRED', '请为当前 agent 设置 BINDKIT_AGENT_ID。')
+        raise SessionError('AGENT_ID_REQUIRED', '请为当前 agent 设置稳定的 BINDKIT_AGENT_ID，或在同一 Codex 聊天中执行。',
+                           details={'exit_code': 2})
     registry = Registry()
     row = registry.session(tool, cli, alias, 'agent', _digest(owner), options or {})
-    return registry.request(row, action, payload)
+    if not wait_approval:
+        return registry.request(row, action, payload)
+    if not registry.supports_approval_resume(row):
+        raise SessionError('APPROVAL_WAIT_UNSUPPORTED', '原会话由旧版 BindKit 创建，无法在此会话内等待审批。', 409,
+                           {'session_id': row['id'], 'hint': '可按默认模式提交，或结束旧会话后重新打开。'})
+    payload = dict(payload, wait_for_approval=True)
+    try:
+        return registry.request(row, action, payload)
+    except SessionError as exc:
+        if exc.code != 'APPROVAL_REQUIRED':
+            raise
+        request_id = exc.details.get('request_id')
+        if not isinstance(request_id, str) or not re.fullmatch(r'apr_[A-Za-z0-9_]+', request_id):
+            raise SessionError('APPROVAL_CHANGED', '未收到有效的审批号，请核对终端记录。', 409,
+                               {'session_id': row['id']}) from None
+        details = dict(exc.details, request_id=request_id, session_id=row['id'])
+        if details.get('busy'):
+            raise SessionError('APPROVAL_BUSY', '相同请求已有执行占用，请在终端核对结果，勿重复提交。',
+                               409, dict(details, exit_code=1)) from None
+        if details.get('started') is not False:
+            raise SessionError('EXECUTION_STATE_UNKNOWN', '无法确认操作尚未执行，请核对终端记录，勿自动重试。',
+                               409, dict(details, exit_code=1, hint='请人工核对执行结果。')) from None
+
+    try:
+        _wait_for_agent_approval(registry, row, details, wait_approval)
+    except KeyboardInterrupt:
+        raise SessionError('APPROVAL_WAIT_CANCELLED', '已停止等待。若随后批准，请在原会话用相同参数重试一次。',
+                           409, dict(details, exit_code=130)) from None
+
+    # Send only once. The worker checks this exact ID again at the execution gate.
+    try:
+        return registry.request(row, action, dict(payload, expected_approval_id=request_id))
+    except SessionError as exc:
+        if exc.code == 'APPROVAL_REQUIRED':
+            raise SessionError('APPROVAL_CHANGED', '原审批未能授权当前操作，请核对终端记录。', 409,
+                               dict(details, exit_code=1)) from None
+        exc.details.update(request_id=request_id, session_id=row['id'])
+        exc.details.setdefault('hint', details['hint'])
+        exc.details.setdefault('expires_at', details.get('expires_at'))
+        raise
+
+
+def _wait_for_agent_approval(registry, row, details, seconds):
+    from bindkit_policy import approval_matches_session, approval_url, get_approval, human_approval_usable_once
+    tool, alias, sid = row['tool'], row['alias'], row['id']
+    request_id = details['request_id']
+    url = approval_url(tool, sid)
+    details['hint'] = '请在 %s 核对审批及终端记录。' % url
+    print('等待人工审批，请打开 %s 核对操作。request_id: %s' % (url, request_id), file=sys.stderr, flush=True)
+    deadline = time.monotonic() + seconds
+    status_errors = {
+        'denied': ('APPROVAL_DENIED', '审批已拒绝，原操作未执行。', 5),
+        'expired': ('APPROVAL_EXPIRED', '审批已过期。若仍需执行，请在原会话重新提交原操作。', 6),
+        'consumed': ('APPROVAL_CONSUMED', '审批已被使用，请查看执行结果，勿重复提交。', 1),
+    }
+    while True:
+        if registry.get(tool, sid)['state'] == 'closed':
+            raise SessionError('TERMINAL_CLOSED', '原终端会话已关闭，等待结束。', 409, dict(details, exit_code=1))
+        approval = get_approval(tool, request_id) or {}
+        if approval.get('id') != request_id or not approval_matches_session(approval, tool, alias, sid):
+            raise SessionError('APPROVAL_CHANGED', '无法核对原会话的审批请求，等待结束。', 409, dict(details, exit_code=1))
+        status = approval.get('status')
+        if status in status_errors:
+            code, message, rc = status_errors[status]
+            raise SessionError(code, message, 409, dict(details, exit_code=rc))
+        if approval.get('execution_lease'):
+            raise SessionError('APPROVAL_BUSY', '该审批已有执行占用，请核对结果，勿重复提交。', 409,
+                               dict(details, exit_code=1))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SessionError('APPROVAL_WAIT_TIMEOUT', '等待人工审批超时，原调用已停止。若随后批准，请在原会话用相同参数重试一次。',
+                               408, dict(details, exit_code=6))
+        if human_approval_usable_once(approval):
+            return
+        if status != 'pending':
+            raise SessionError('APPROVAL_CHANGED', '原审批不再满足单次人工授权，等待结束。', 409, dict(details, exit_code=1))
+        time.sleep(min(0.25, remaining))
 
 
 def close_agent(tool, alias):
@@ -263,6 +360,100 @@ def _web_session_options(app, login, alias):
     return options
 
 
+def _check_web_database(app, login, row):
+    options = _web_session_options(app, login, row['alias'])
+    if not options.get('db_target') or row['scope'] != Registry.scope(options):
+        raise SessionError('CONNECTION_CHANGED', '当前数据库连接已改变。请从数据库列表重新打开 SQL 编辑器。', 409)
+
+
+def _terminal_approvals(app, login, registry, row, method, path, body):
+    from bindkit_console import ConsoleError
+    from bindkit_policy import approval_matches_session, human_approval_usable_once
+
+    sid = row['id']
+    listing = path == ['approvals']
+    connecting = path == ['open']
+    deciding = len(path) == 3 and path[0] == 'approvals' and path[2] in ('approve', 'reject')
+    if not (listing or connecting or deciding):
+        raise SessionError('NOT_FOUND', '终端审批接口不存在。', 404)
+    if method != ('GET' if listing else 'POST'):
+        raise SessionError('METHOD_NOT_ALLOWED', '请求方式不支持。', 405)
+    if listing:
+        records = [ap for ap in app.approvals.list('all')
+                   if ap.get('status') in ('pending', 'approved') and approval_matches_session(ap, app.tool, row['alias'], sid)]
+    else:
+        if connecting:
+            if set(body) != {'request_id'} or not isinstance(body['request_id'], str):
+                raise SessionError('INVALID_REQUEST', '请指定此终端已批准的申请。')
+            rid = body['request_id']
+        else:
+            rid = path[1]
+            if (path[2] == 'approve' and (set(body) != {'resume'} or type(body['resume']) is not bool)
+                    or path[2] == 'reject' and body):
+                raise SessionError('INVALID_REQUEST', '请指定一次审批决定。')
+        ap = app.approvals.get(rid)
+        if not ap or ap.get('id') != rid or not approval_matches_session(ap, app.tool, row['alias'], sid):
+            raise SessionError('APPROVAL_NOT_FOUND', '本终端没有这条审批请求。', 404)
+        records = [ap]
+
+    owned = row['mode'] == 'web' and row['owner'] == _digest(login.nonce) and row['state'] != 'closed'
+    new_worker = owned and registry.supports_approval_resume(row)
+    pending = registry.pending_approval_ids(row) if new_worker and records else set()
+    if app.tool == 'db' and pending:
+        try:
+            _check_web_database(app, login, row)
+        except (SessionError, ConsoleError):
+            if deciding and body.get('resume') and rid in pending:
+                raise
+            pending.clear()
+
+    def resume_action(ap):
+        if not owned or ap.get('requester') != 'web' or ap.get('execution_lease'):
+            return None
+        if new_worker:
+            return 'resume_approval' if ap['id'] in pending else None
+        # Old SSH workers already implement idempotent open, binding checks and a
+        # single-use lease. No other old-worker operation is safe to reconstruct.
+        if app.tool == 'ssh' and row['state'] == 'pending' and ap.get('action') == 'terminal_open':
+            try:
+                target = json.loads(ap['target'])
+            except (ValueError, TypeError):
+                return None
+            if (isinstance(target, dict) and target.get('version') == 2 and target.get('session') == sid
+                    and ap.get('review_digest') == _digest(ap['target'])):
+                return 'open'
+        return None
+
+    if listing:
+        shown = []
+        for ap in records:
+            can_resume = bool(resume_action(ap))
+            if ap['status'] == 'pending' or (can_resume and app.tool == 'ssh' and row['state'] == 'pending'
+                    and human_approval_usable_once(ap)):
+                shown.append(dict(app.approvals.public(ap), can_resume=can_resume))
+        return {'approvals': shown}
+
+    action = resume_action(ap)
+    if connecting:
+        if not (app.tool == 'ssh' and row['state'] == 'pending' and action and ap.get('action') == 'terminal_open'
+                and human_approval_usable_once(ap)):
+            raise SessionError('TERMINAL_NOT_OPEN', '此申请不能连接当前登录的终端。', 409)
+    else:
+        approve = path[2] == 'approve'
+        ap = app.approvals.decide(rid, approve, {}, session=row)
+        if not (approve and body['resume'] and action):
+            return {'approval': app.approvals.public(ap), 'resumed': False}
+    try:
+        registry.request(row, action, {'request_id': rid} if action == 'resume_approval' else {}, web_nonce=login.nonce)
+    except SessionError as exc:
+        exc.details.update(approval_status='approved', request_id=rid, session_id=sid)
+        if exc.code == 'TIMEOUT':
+            raise SessionError('EXECUTION_STATE_UNKNOWN', '审批已批准，执行响应超时，请在终端核对结果。',
+                               exc.status, exc.details) from None
+        raise
+    return {'approval': app.approvals.public(app.approvals.get(rid)), 'resumed': True}
+
+
 def web_dispatch(app, login, method, parts, body, query):
     registry = Registry(app.runtime_dir)
     owner = _digest(login.nonce)
@@ -281,10 +472,14 @@ def web_dispatch(app, login, method, parts, body, query):
         row = registry.session(app.tool, cli, alias, 'web', owner, options)
         registry.request(row, 'open', {}, web_nonce=login.nonce)
         return registry.public(registry.get(app.tool, row['id']), owner)
+    if len(parts) < 2:
+        raise SessionError('NOT_FOUND', '终端接口不存在。', 404)
+    sid, action = parts[:2]
+    row = registry.get(app.tool, sid)
+    if action in ('approvals', 'open'):
+        return _terminal_approvals(app, login, registry, row, method, parts[1:], body)
     if len(parts) != 2:
         raise SessionError('NOT_FOUND', '终端接口不存在。', 404)
-    sid, action = parts
-    row = registry.get(app.tool, sid)
     if action == 'output' and method == 'GET':
         offset = _integer(query.get('offset', ['0'])[0], 0, 2**63-1)
         wait = _integer(query.get('wait', ['0'])[0], 0, 1)
@@ -308,9 +503,7 @@ def web_dispatch(app, login, method, parts, body, query):
                 type(body[key]) is not bool for key in ('write', 'unsafe') if key in body):
             raise SessionError('INVALID_REQUEST', '请填写 SQL 并确认执行权限。')
         if 'terminal_target' in app.handlers:
-            options = _web_session_options(app, login, row['alias'])
-            if row['scope'] != registry.scope(options):
-                raise SessionError('CONNECTION_CHANGED', '当前数据库连接已改变。请从数据库列表重新打开 SQL 编辑器。', 409)
+            _check_web_database(app, login, row)
     elif action != 'close' or body:
         raise SessionError('INVALID_REQUEST', '不支持的终端操作。')
     return registry.request(row, action, body, web_nonce=login.nonce)
@@ -320,6 +513,7 @@ def _worker(cli, fd, sid, tool, alias, mode, options):
     # CLI adapters import this module by name. Share SessionError's identity
     # with them even when the worker was started with this file as __main__.
     sys.modules['bindkit_sessions'] = sys.modules[__name__]
+    import bindkit_policy as policy
     listener = socket.socket(fileno=int(fd))
     path = Path(listener.getsockname())
     registry = Registry()
@@ -336,6 +530,10 @@ def _worker(cli, fd, sid, tool, alias, mode, options):
         listener.settimeout(1)
         db = registry.connect()
         owner = registry.get(tool, sid)['owner']
+        pending = {}
+        def publish_pending():
+            db.execute('UPDATE approval_workers SET pending=? WHERE session_id=?', (json.dumps(list(pending)), sid))
+
         try:
             while True:
                 if mode == 'web':
@@ -343,6 +541,14 @@ def _worker(cli, fd, sid, tool, alias, mode, options):
                     if (time.time() >= options['web_expires_at'] or
                             SecretStore(str(registry.runtime / 'secret.json')).session_epoch() != options['web_epoch']):
                         break
+                    for rid, (op, args, deadline) in list(pending.items()):
+                        if time.time() >= deadline:
+                            record = policy.get_approval(tool, rid)
+                            if record and record.get('status') == 'approved':
+                                pending[rid] = (op, args, datetime.fromisoformat(record['expires_at']).timestamp())
+                            else:
+                                del pending[rid]
+                                publish_pending()
                 if terminal is not None:
                     if getattr(terminal, 'closed', False):
                         break
@@ -362,10 +568,19 @@ def _worker(cli, fd, sid, tool, alias, mode, options):
                         continue  # Client left before its request was dispatched.
                     try:
                         action, payload = message['action'], message['payload']
+                        expected = payload.get('expected_approval_id') if mode == 'agent' else None
+                        resuming = action == 'resume_approval'
                         if mode == 'web':
                             nonce = message.get('web_nonce')
                             if not isinstance(nonce, str) or not hmac.compare_digest(_digest(nonce), owner):
                                 raise SessionError('READ_ONLY', '手动终端只接受创建它的网页登录会话输入。', 403)
+                        if resuming:
+                            expected = payload.get('request_id')
+                            if mode != 'web' or expected not in pending:
+                                raise SessionError('APPROVAL_UNAVAILABLE', '原操作已释放，请由发起人核对终端记录。', 409)
+                            # Remove before dispatch. A lost reply must never make this action replayable.
+                            action, payload, _ = pending.pop(expected)
+                            publish_pending()
                         if action == 'close':
                             if terminal:
                                 terminal.close()
@@ -377,13 +592,25 @@ def _worker(cli, fd, sid, tool, alias, mode, options):
                         else:
                             if terminal is None:
                                 terminal = module.open_terminal(alias, mode, options, recorder.write)
-                            result = terminal.handle(action, payload)
+                            flags = (payload.get('write') is True, payload.get('unsafe') is True) if tool == 'db' else None
+                            with policy.terminal_approval_request(
+                                    waiting=mode == 'agent' and payload.get('wait_for_approval') is True,
+                                    expected=expected, sql_flags=flags):
+                                result = terminal.handle(action, payload)
+                            if resuming:
+                                result = {}  # The transcript already contains the human-readable outcome.
                         state = 'closed' if stop else 'open'
                         db.execute('UPDATE sessions SET state=?,updated_at=? WHERE id=?', (state, time.time(), sid))
                         if action == 'resize':
                             db.execute('UPDATE sessions SET cols=?,rows=? WHERE id=?', (payload['cols'], payload['rows'], sid))
                         answer = {'data': result or {}}
                     except SessionError as exc:
+                        if (exc.code == 'APPROVAL_REQUIRED' and exc.details.get('started') is False
+                                and mode == 'web' and not resuming and not exc.details.get('busy')
+                                and (tool, action) in (('ssh', 'open'), ('db', 'query'))):
+                            rid = exc.details['request_id']
+                            pending.setdefault(rid, (action, payload, datetime.fromisoformat(exc.details['expires_at']).timestamp()))
+                            publish_pending()
                         answer = {'error': {'code': exc.code, 'message': exc.message,
                                             'status': exc.status, 'details': exc.details}}
                     except (Exception, SystemExit):

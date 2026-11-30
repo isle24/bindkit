@@ -110,7 +110,7 @@ except ImportError:                     # pragma: no cover - Windows
 # 常量
 # ---------------------------------------------------------------------------
 
-KERNEL_VERSION = "1.4.0"
+KERNEL_VERSION = "1.4.1"
 VERSION = KERNEL_VERSION                      # 兼容别名
 
 ALLOWED_TOOLS = ("ssh", "db")
@@ -1070,6 +1070,23 @@ class ApprovalStore:
         self.app = app
         self._lock = threading.Lock()
 
+    @staticmethod
+    def public(ap):
+        # Targets and notes have already passed the policy's review redaction.
+        fields = ("id", "tool", "alias", "action", "target", "requester", "session_id", "status",
+                  "created_at", "expires_at", "decided_at", "decided_by", "consumes_left",
+                  "consumed_at", "ttl_s", "note")
+        item = {key: ap[key] for key in fields if key in ap}
+        item["human_only"] = bool(ap.get("human_only") or ap.get("action") in ("sudo_batch", "terminal_open"))
+        return item
+
+    def get(self, approval_id):
+        _validate_approval_id(approval_id)
+        if self.app.policy_module is not None:
+            return self.app.policy_module.get_approval(self.app.tool, approval_id)
+        ap = self._load_file(approval_id)
+        return dict(ap, status=self._effective_status(ap)) if ap else None
+
     # ---- 目录 / 文件（仅测试降级用） ----
 
     def _dir(self):
@@ -1093,7 +1110,7 @@ class ApprovalStore:
     def _effective_status(self, ap):
         status = ap.get("status")
         expires = _parse_iso_or_none(ap.get("expires_at"))
-        if status == "pending" and expires is not None and expires <= time.time():
+        if status in ("pending", "approved") and not ap.get("execution_lease") and (expires is None or expires <= time.time()):
             return "expired"
         return status
 
@@ -1131,13 +1148,13 @@ class ApprovalStore:
         out = []
         for ap in items:
             item = dict(ap)
-            if item.get("_effective_status") == "expired" and item.get("status") == "pending":
+            if item.get("_effective_status") == "expired":
                 item["status"] = "expired"
             item.pop("_effective_status", None)
             out.append(item)
         return out
 
-    def _fallback_decide(self, approval_id, approve, body):
+    def _fallback_decide(self, approval_id, approve, body, session=None):
         consumes = _int_param(body, "consumes", 1, APPROVAL_CONSUMES_MIN,
                               APPROVAL_CONSUMES_MAX)
         ttl_s = _int_param(body, "ttl_s", None, APPROVAL_TTL_MIN, APPROVAL_TTL_MAX)
@@ -1146,7 +1163,11 @@ class ApprovalStore:
             raise ConsoleError("INVALID_PARAM", "note 必须是字符串")
         with self._lock:
             ap = self._load_file(approval_id)
-            if not ap:
+            if session and ap:
+                from bindkit_policy import approval_matches_session
+                if not approval_matches_session(ap, self.app.tool, session["alias"], session["id"]):
+                    ap = None
+            if not ap or ap.get("id") != approval_id:
                 raise ConsoleError("APPROVAL_NOT_FOUND", "审批单不存在：%s" % approval_id,
                                    status=404)
             if ap.get("status") != "pending":
@@ -1201,7 +1222,7 @@ class ApprovalStore:
         except Exception:  # noqa: BLE001
             return 0
 
-    def decide(self, approval_id, approve, body):
+    def decide(self, approval_id, approve, body, session=None):
         _validate_approval_id(approval_id)
         app = self.app
         if app.policy_module is not None:
@@ -1213,7 +1234,10 @@ class ApprovalStore:
                 raise ConsoleError("INVALID_PARAM", "note 必须是字符串")
             note = _truncate(note, AUDIT_TARGET_TRUNCATE) if note is not None else None
             try:
-                if approve:
+                if session is not None:
+                    result = app.policy_module.decide_terminal_approval(
+                        app.tool, approval_id, session["id"], session["alias"], approve)
+                elif approve:
                     result = app.policy_module.approve(
                         app.tool, approval_id, consumes=consumes,
                         ttl_s=ttl_s if ttl_s is not None else DEFAULT_APPROVAL_TTL,
@@ -1231,7 +1255,7 @@ class ApprovalStore:
                 raise ConsoleError("APPROVAL_STORE_ERROR", "审批模块返回格式异常",
                                    status=500)
             return result
-        return self._fallback_decide(approval_id, approve, body)
+        return self._fallback_decide(approval_id, approve, body, session)
 
     @staticmethod
     def _map_policy_value_error(exc):
@@ -1535,11 +1559,11 @@ class ConsoleApp:
     def list_approvals(self, status_filter):
         if status_filter not in ("pending", "all"):
             raise ConsoleError("INVALID_PARAM", "status 只能是 pending 或 all")
-        return {"approvals": self.approvals.list(status_filter)}
+        return {"approvals": [self.approvals.public(ap) for ap in self.approvals.list(status_filter)]}
 
     def decide_approval(self, approval_id, approve, body, source="127.0.0.1"):
         result = self.approvals.decide(approval_id, approve, body)
-        return {"approval": result}
+        return {"approval": self.approvals.public(result)}
 
     def list_audit(self, query):
         params = _flat_query(query)
@@ -2084,7 +2108,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
                 data = web_dispatch(app, session, method, rest[1:], self._body, query)
             except SessionError as exc:
                 error = {"code": exc.code, "message": exc.message}
-                for key in ("request_id", "hint", "expires_at", "exit_code"):
+                for key in ("request_id", "session_id", "approval_status", "hint", "expires_at", "exit_code"):
                     if key in exc.details:
                         error[key] = exc.details[key]
                 self._send_json(exc.status, {"ok": False, "error": error}, head=head)

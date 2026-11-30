@@ -74,7 +74,7 @@ def protected_operation(command):
 
 def review_gate(tool, gate, context, policy_module, recheck, reviewer=None):
     """AI cannot itself grant execution: only a fresh deterministic gate can."""
-    if not gate or gate.get('decision') != 'ask' or gate.get('busy') or context.get('hard_allowed') is not True or context.get('protected') is not False:
+    if not gate or gate.get('decision') != 'ask' or gate.get('busy') or gate.get('human_only') or context.get('hard_allowed') is not True or context.get('protected') is not False:
         return gate
     try:
         request_id = gate.get('request_id')

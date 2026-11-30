@@ -29,7 +29,7 @@ _PRIVATE_KEY_BEGIN = re.compile(r'-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----')
 def _raise_gate(result):
     code = result.get('code') or 'AUTHZ_DENIED'
     rc = result.get('exit_code', {'APPROVAL_REQUIRED': 6, 'AUTHZ_DENIED': 5, 'SUDO_DENIED': 5}.get(code, 1))
-    details = {k: result[k] for k in ('request_id', 'expires_at', 'hint') if result.get(k)}
+    details = {k: result[k] for k in ('request_id', 'expires_at', 'hint', 'busy', 'started') if k in result}
     raise SessionError(code, result.get('message', '操作未获授权。'),
                        409 if code == 'APPROVAL_REQUIRED' else 403, dict(details, exit_code=rc))
 

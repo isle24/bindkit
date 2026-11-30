@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -219,6 +220,68 @@ class SSHTerminalTests(IsolatedHome):
         record = self.home / '.bindconsole/terminals' / (first['session_id'] + '.tty')
         self.assertIn(b'from-first', record.read_bytes())
 
+    def test_waiting_ssh_cli_runs_one_human_approved_batch_in_the_original_session(self):
+        cli = [sys.executable, str(ROOT / 'sshbind/sshbind')]
+        env = dict(os.environ, BINDKIT_AGENT_ID='fixture-waiting-agent')
+        self.addCleanup(subprocess.run, cli + ['session', 'close', '--json', 'demo'],
+                        env=env, capture_output=True, timeout=6)
+        ordinary = subprocess.run(cli + ['exec', '--json', 'demo', 'export WAIT_CONTEXT=kept'],
+                                  env=env, capture_output=True, text=True, timeout=6, check=True)
+        sid = json.loads(ordinary.stdout)['session_id']
+        steps = ['echo first >> "$HOME/completed-steps"', 'echo second >> "$HOME/completed-steps"']
+        immediate = subprocess.run(cli + ['exec', '--json', '--as-user', 'root', '--batch', 'demo', *steps],
+                                   env=env, capture_output=True, text=True, timeout=6)
+        ask = json.loads(immediate.stdout)
+        self.assertEqual((immediate.returncode, ask.get('session_id')), (6, sid))
+        self.assertIn('/ssh/#/terminals?session=' + sid, ask['error']['hint'])
+        command = cli + ['exec', '--json', '--wait-approval', '6', '--as-user', 'root', '--batch', 'demo', *steps]
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            self.assertTrue(select.select([proc.stderr], [], [], 5)[0])
+            message = proc.stderr.readline()
+            self.assertIn('/ssh/#/terminals?session=' + sid, message)
+            rid = re.search(r'\bapr_[A-Za-z0-9_]+', message).group()
+            self.assertEqual(rid, ask['error']['request_id'])
+            record = self.policy.get_approval('ssh', rid)
+            self.assertTrue(all(step.split()[1] in record['target'] for step in steps))
+            self.assertFalse((self.home / 'completed-steps').exists())
+            self.assertFalse(select.select([proc.stdout], [], [], 0)[0])
+            self.policy.approve('ssh', rid, decided_by='web', consumes=7)
+            stdout, stderr = proc.communicate(timeout=8)
+        reply = json.loads(stdout)
+        self.assertEqual(proc.returncode, 0, (reply, stderr))
+        self.assertEqual((reply['session_id'], reply['target_user'], reply['persistent_shell']), (sid, 'root', False))
+        self.assertEqual((self.home / 'completed-steps').read_text(), 'first\nsecond\n')
+        self.assertEqual(self.policy.get_approval('ssh', rid)['status'], 'consumed')
+        after = subprocess.run(cli + ['exec', '--json', 'demo', 'printf %s "$WAIT_CONTEXT"'],
+                               env=env, capture_output=True, text=True, timeout=6, check=True)
+        self.assertEqual(json.loads(after.stdout)['stdout'], 'kept')
+
+    def test_waited_ssh_keeps_unknown_transport_result_and_does_not_replay(self):
+        wrapper = self.home / 'bin/ssh'
+        wrapper.write_text(wrapper.read_text().replace('os.execv(', '''
+if remote.startswith('sudo -S '):
+    with open(os.path.join(os.environ['HOME'], 'transport-attempts'), 'a') as log:
+        print('started transport', file=log)
+    sys.exit(255)
+os.execv('''))
+        cli = [sys.executable, str(ROOT / 'sshbind/sshbind')]
+        env = dict(os.environ, BINDKIT_AGENT_ID='fixture-lost-response')
+        self.addCleanup(subprocess.run, cli + ['session', 'close', '--json', 'demo'],
+                        env=env, capture_output=True, timeout=6)
+        cmd = cli + ['exec', '--json', '--wait-approval', '6', '--as-user', 'root', 'demo', 'printf ordinary']
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            self.assertTrue(select.select([proc.stderr], [], [], 5)[0])
+            message = proc.stderr.readline()
+            self.assertIn('/ssh/#/terminals?session=', message)
+            request_id = re.search(r'\bapr_[A-Za-z0-9_]+', message).group()
+            self.policy.approve('ssh', request_id, decided_by='web')
+            stdout, _ = proc.communicate(timeout=8)
+        result = json.loads(stdout)
+        self.assertEqual((proc.returncode, result['error']['code'], result['started']),
+                         (255, 'EXECUTION_STATE_UNKNOWN', None))
+        self.assertEqual((self.home / 'transport-attempts').read_text().splitlines(), ['started transport'])
+        self.assertEqual(self.policy.get_approval('ssh', request_id)['status'], 'consumed')
+
     def test_batch_approval_shows_every_command_and_does_not_authorize_changes_or_stdin(self):
         terminal = self.terminal()
         terminal.handle('open', {})
@@ -285,6 +348,67 @@ class SSHTerminalTests(IsolatedHome):
             keys(b'touch "$HOME/forbidden"\n')
         self.assertTrue(terminal.closed)
         self.assertFalse((self.home / 'forbidden').exists())
+
+    def test_terminal_http_approval_opens_only_the_original_manual_session(self):
+        from bindkit_console import create_server
+        from bindkit_sessions import Registry
+        sys.path.insert(0, str(ROOT / 'bindconsole/tests/backend'))
+        from test_console import TestClient
+
+        server = create_server('ssh', 0, handlers=self.ssh.build_console_handlers(), policy=self.policy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        owner, other = (TestClient(server.server_address[1]) for _ in range(2))
+        password = {'password': 'fixture-browser-login'}
+        self.assertEqual(owner.post('/api/setup', password).status, 201)
+        for client in (owner, other):
+            client.csrf = client.post('/api/login', password).data['csrf_token']
+        url = '/api/terminals'
+        first = owner.post(url, {'alias': 'demo'})
+        self.addCleanup(owner.post, '/api/logout', {})
+        self.assertEqual(first.error['code'], 'APPROVAL_REQUIRED', first.text)
+        self.assertIn('session_id', first.error)
+        sid, rid = first.error['session_id'], first.error['request_id']
+        endpoint = url + '/' + sid + '/approvals'
+        self.assertEqual(self.policy.get_approval('ssh', rid)['session_id'], sid)
+        self.assertEqual(owner.get(endpoint).data['approvals'][0]['id'], rid)
+        self.assertTrue(owner.get(endpoint).data['approvals'][0]['can_resume'])
+        self.assertFalse(other.get(endpoint).data['approvals'][0]['can_resume'])
+        wrong_sid = other.post(url, {'alias': 'demo'}).error['session_id']
+        wrong = other.post(url + '/' + wrong_sid + '/approvals/' + rid + '/approve', {'resume': True})
+        self.assertEqual(wrong.status, 404, wrong.text)
+        self.assertEqual(owner.post(endpoint + '/' + rid + '/approve', {'resume': True}, csrf=None).status, 403)
+        self.assertFalse(self.transport_log.exists())
+        decision = owner.post(endpoint + '/' + rid + '/approve', {'resume': True})
+        self.assertEqual(decision.status, 200, decision.text)
+        self.assertTrue(decision.data['resumed'])
+        self.assertEqual(self.policy.get_approval('ssh', rid)['status'], 'consumed')
+        self.assertEqual(Registry().get('ssh', sid)['state'], 'open')
+        self.assertEqual(owner.post(endpoint + '/' + rid + '/approve', {'resume': True}).status, 409)
+        self.assertEqual(len(self.transport_log.read_text().splitlines()), 1)
+
+        # A v1.4.0 worker has the structured, digest-bound SSH target and the original open RPC.
+        legacy = other.get(url + '/' + wrong_sid + '/approvals').data['approvals'][0]
+        ap = self.policy.get_approval('ssh', legacy['id'])
+        del ap['session_id']
+        self.policy._save_approval('ssh', ap)
+        approved = self.policy.approve('ssh', ap['id'])
+        with patch.object(Registry, 'supports_approval_resume', return_value=False):
+            self.policy._save_approval('ssh', dict(approved, expires_at='unparseable'))
+            self.assertEqual(other.get(url + '/' + wrong_sid + '/approvals').data['approvals'], [])
+            self.assertEqual(other.post(url + '/' + wrong_sid + '/open', {'request_id': ap['id']}).status, 409)
+            self.assertEqual(len(self.transport_log.read_text().splitlines()), 1)
+            self.policy._save_approval('ssh', approved)
+            listed = other.get(url + '/' + wrong_sid + '/approvals').data['approvals']
+            self.assertEqual([(a['id'], a['status'], a['can_resume']) for a in listed],
+                             [(ap['id'], 'approved', True)])
+            reopened = other.post(url + '/' + wrong_sid + '/open', {'request_id': ap['id']})
+        self.assertEqual(reopened.status, 200, reopened.text)
+        self.assertTrue(reopened.data['resumed'])
+        self.assertEqual(self.policy.get_approval('ssh', ap['id'])['status'], 'consumed')
+        for client, session_id in ((owner, sid), (other, wrong_sid)):
+            self.assertEqual(client.post(url + '/' + session_id + '/close', {}).status, 200)
 
     def test_raw_terminal_deny_and_agent_interactive_sudo_stop_before_dispatch(self):
         self.policy.write_policy('ssh', {'version': 1, 'defaults': {'sudo': 'deny'}})

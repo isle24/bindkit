@@ -50,7 +50,7 @@ from datetime import datetime
 # 路径与常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 BASE_DIR = os.path.join(os.path.expanduser("~"), ".ssh", "sshbind")
 KEYS_DIR = os.path.join(BASE_DIR, "keys")
 STATE_FILE = os.path.join(BASE_DIR, "servers.json")
@@ -2306,7 +2306,9 @@ def cmd_exec(args):
         words = shlex.split(command)
     except ValueError:
         words = args.command
-    misplaced = [token for token in args.command if token in ("--json", "--timeout", "--as-user", "--stdin", "--batch")]
+    misplaced = [token for token in args.command if token in
+                 ("--json", "--timeout", "--wait-approval", "--as-user", "--stdin", "--batch")
+                 or token.startswith("--wait-approval=")]
     misplaced += [token for token in words if token == "--as-user" or token.startswith("--as-user=")]
     if misplaced:
         die("选项必须写在别名之前，例如 sshbind exec --as-user app --json 别名 '命令'")
@@ -2321,14 +2323,17 @@ def cmd_exec(args):
         if len(stdin_data) > 8 * 1024 * 1024:
             die("标准输入超过8MiB限制")
     sessions = _extension_module("bindkit_sessions")
-    if sessions and sessions.agent_id():
+    wait_approval = getattr(args, "wait_approval", 0)
+    if wait_approval and not sessions:
+        return _emit_gate_ssh(args, {"code": "UNSUPPORTED", "message": "等待审批需要连续会话组件，请更新 BindKit。"}, command)
+    if sessions and (sessions.agent_id() or wait_approval):
         payload = {"command": command, "timeout": args.timeout, "as_user": getattr(args, "as_user", None)}
         if batch is not None:
             payload["batch"] = batch
         if stdin_data is not None:
             payload["stdin"] = base64.b64encode(stdin_data).decode("ascii")
         try:
-            result = sessions.agent_request("ssh", __file__, args.name, "exec", payload)
+            result = sessions.agent_request("ssh", __file__, args.name, "exec", payload, wait_approval=wait_approval)
         except sessions.SessionError as exc:
             return _emit_gate_ssh(args, dict(exc.details or {}, code=exc.code, message=exc.message), command)
     else:
@@ -2582,6 +2587,8 @@ def build_parser():
     ex.add_argument("--json", action="store_true",
                     help="以 JSON 输出（含 exit_code / stdout / stderr / duration_ms）")
     ex.add_argument("--timeout", type=int, default=120, help="超时秒数（默认 120）")
+    ex.add_argument("--wait-approval", metavar="SECONDS", type=int, default=0,
+                    help="在原 agent 会话等待人工审批 0–3600 秒（默认 0，立即返回）")
     ex.add_argument("--as-user", help="通过受管 sudo 以指定身份执行")
     ex.add_argument("--batch", action="store_true", help="与 --as-user 一起使用，每个命令参数是一个步骤，整批审批一次")
     ex.add_argument("--stdin", action="store_true", help="将标准输入送给远端命令（最多8MiB）")
