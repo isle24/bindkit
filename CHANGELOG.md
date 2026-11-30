@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## v1.4.0 — 2026-11-30
 
+- Start both tools on a single local address with either `sshbind --startserver` or `dbbind --startserver`. Sign in once to reach SSH terminals, SQL queries and the corresponding approval pages.
 - Keep an ordinary SSH shell or a database connection across calls from the same agent. The web consoles can open a manual terminal, follow live output and replay closed sessions.
 - Approve an ordered batch of privileged SSH commands in one decision. The manual SSH terminal supports interactive `sudo -i`. Managed sudo uses the verified login credential when a separate sudo password is absent.
 

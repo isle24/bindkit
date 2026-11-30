@@ -59,16 +59,18 @@
   function terminalPage(view, ctx) {
     const ssh = BC.app.state.tool === 'ssh';
     const resource = BC.app.state.resource;
+    const resourceLabel = ssh ? '服务器' : '数据库';
+    const openLabel = ssh ? '打开 SSH 终端' : '打开 SQL 编辑器';
     const selectedId = new URLSearchParams(location.hash.split('?')[1] || '').get('session');
     const head = UI.pageHeader({ title: ssh ? 'SSH 终端' : 'SQL 终端' });
     head.el.classList.add('terminal-page-head');
     head.setCount(null);
     const picker = UI.selectInput({ testid: 'terminal-alias', disabled: true, options: [{ value: '', label: '正在加载连接…' }] });
-    const newButton = UI.button({ label: '打开会话', variant: 'primary', disabled: true, testid: 'terminal-new' });
+    const newButton = UI.button({ label: openLabel, variant: 'primary', disabled: true, testid: 'terminal-new' });
     const openError = UI.el('div', { role: 'status' });
     const list = UI.el('nav', { 'class': 'terminal-list', 'aria-label': '会话记录' });
     const connections = UI.el('div', { id: 'terminal-connections' }, [
-      UI.el('div', { 'class': 'terminal-creator' }, [UI.field(ssh ? '服务器' : '数据库', picker), newButton, openError]), list
+      UI.el('div', { 'class': 'terminal-creator' }, [UI.field(resourceLabel, picker), newButton, openError]), list
     ]);
     const toggle = UI.el('button', { type: 'button', 'class': 'terminal-mobile-switch',
       'aria-expanded': String(!selectedId), 'aria-controls': connections.id, text: '连接与会话' });
@@ -80,8 +82,8 @@
     const layout = UI.el('div', { 'class': 'terminal-layout' }, [aside, detail]);
     view.append(head.el, layout);
     list.appendChild(UI.loadingBlock('正在加载会话…'));
-    detail.appendChild(UI.emptyBlock({ title: selectedId ? '正在打开会话…' : '选择或新建会话',
-      hint: selectedId ? '' : '可旁观 Agent 的实时输出，也可打开手动会话。已结束的会话可查看历史记录。' }));
+    detail.appendChild(UI.emptyBlock({ title: selectedId ? '正在打开会话…' : '选择' + resourceLabel + (ssh ? '以输入命令' : '以输入 SQL'),
+      hint: selectedId ? '' : '选择连接并点击「' + openLabel + '」，或从会话记录中查看 Agent 输出。' }));
 
     let attached = null;
     let lastList = '';
@@ -94,7 +96,7 @@
         if (!current()) return;
         UI.clear(picker);
         const aliases = data[resource].filter(alias => alias.usable === true);
-        picker.appendChild(UI.el('option', { value: '', text: aliases.length ? '选择连接…' : '没有可用连接' }));
+        picker.appendChild(UI.el('option', { value: '', text: aliases.length ? '选择' + resourceLabel + '…' : '没有可用' + resourceLabel }));
         aliases.forEach(alias => {
           const name = alias.name || alias.alias;
           picker.appendChild(UI.el('option', { value: name, text: name }));
@@ -102,6 +104,12 @@
         picker.disabled = !aliases.length;
         if (aliases.length === 1) picker.selectedIndex = 1;
         newButton.disabled = !picker.value;
+        if (!aliases.length && !selectedId) {
+          UI.clear(detail);
+          detail.appendChild(UI.emptyBlock({ title: '暂无可用' + resourceLabel,
+            hint: '添加可用连接后即可' + openLabel + '。已有会话仍可从记录中查看。',
+            action: UI.el('a', { href: '#/' + resource, text: '管理' + resourceLabel }) }));
+        }
       } catch (error) {
         if (current()) openError.appendChild(UI.errorBanner(error, loadAliases));
       }
@@ -319,8 +327,11 @@
         UI.clear(streamMessage);
         if (!ready && !batch.more) {
           ready = true; sync(); fitScreen();
-          if (firstAttach && ssh && owned() && document.activeElement === document.body &&
-              !window.matchMedia('(pointer: coarse)').matches) term.focus();
+          if (firstAttach && owned() && document.activeElement === document.body &&
+              !window.matchMedia('(pointer: coarse)').matches) {
+            if (ssh) term.focus();
+            else editor.querySelector('textarea').focus();
+          }
           firstAttach = false;
         }
         size.textContent = term.cols + ' × ' + term.rows;

@@ -273,7 +273,6 @@
           return;
         }
         UI.successToast('管理密码已设置，请登录');
-        app().navigate('#/login', { replace: true });
         app().render();
       }).catch(function (err) {
         if (err && err.status === 403) {
@@ -301,7 +300,7 @@
     view.appendChild(UI.el('h1', { 'class': 'auth-title', text: '登录' }));
     view.appendChild(UI.el('p', {
       'class': 'auth-sub',
-      text: '输入管理密码以进入 ' + info.product + ' 控制台。仅限本机 127.0.0.1 访问。'
+      text: state().unified ? '登录后可使用 SSH 和数据库工作区。' : '输入管理密码以进入 ' + info.product + ' 控制台。'
     }));
 
     var error = UI.formError();
@@ -358,12 +357,11 @@
         pw.value = '';
         return app().refreshStatus();
       }).then(function (status) {
-        if (status.setupRequired) { app().navigate('#/setup', { replace: true }); return; }
+        if (status.setupRequired) { app().render(); return; }
         if (!status.authenticated) {
           error.show({ message: '登录状态未生效，请重试' });
           return;
         }
-        app().navigate(app().defaultRoute(), { replace: true });
         app().render();
       }).catch(function (err) {
         error.show(err);
@@ -436,8 +434,9 @@
     return '没有可用的 sudo 密码';
   }
 
-  function terminalButton(alias, usable, ctx, label) {
-    var btn = UI.btnLink(label, { testid: 'terminal-' + alias, disabled: usable !== true });
+  function terminalButton(alias, usable, ctx, label, testid) {
+    var btn = UI.btnLink(label, { testid: testid || 'terminal-' + alias, disabled: usable !== true });
+    btn.title = '打开 ' + alias + ' 的' + (state().tool === 'ssh' ? ' SSH 终端' : ' SQL 编辑器');
     btn.addEventListener('click', function () { return BC.terminals.openFromRow(alias, btn, ctx); });
     return btn;
   }
@@ -1018,7 +1017,10 @@
           label: '别名',
           render: function (row) {
             var box = UI.el('div');
-            box.appendChild(UI.el('div', { 'class': 'cell-name', text: row.db.alias }));
+            var db = row.db;
+            var name = db.usable === true ? terminalButton(db.alias, true, ctx, db.alias, 'db-name-' + db.alias)
+              : UI.el('span', { text: db.alias });
+            box.appendChild(UI.el('div', { 'class': 'cell-name' }, [name]));
             if (row.db.origin) box.appendChild(UI.el('div', { 'class': 'usable-reason', text: '来源 ' + row.db.origin }));
             return box;
           }
@@ -1541,7 +1543,8 @@
 
     var head = UI.pageHeader({
       title: '审批中心',
-      sub: '核对 SSH 终端、提权命令和数据库操作的授权范围。批准后，发起人可重新提交原操作。',
+      sub: (state().tool === 'ssh' ? '核对 SSH 终端和提权命令的授权范围。' : '核对数据库操作的授权范围。') +
+        '批准后，发起人可重新提交原操作。',
       actions: [
         tabs,
         UI.button({ label: '刷新', variant: 'ghost', small: true, testid: 'btn-refresh', onClick: function () { load(true); } })
@@ -1761,7 +1764,8 @@
   function auditPage(view, ctx) {
     var pageRoot = UI.el('div');
     view.appendChild(pageRoot);
-    var head = UI.pageHeader({ title: '审计', sub: '两个工具的操作记录，按时间倒序。翻页保留同一快照，刷新获取新记录。' });
+    var head = UI.pageHeader({ title: '审计', sub: '默认显示' + (state().tool === 'ssh' ? ' SSH ' : '数据库') +
+      '操作，可按工具筛选。翻页保留同一快照，刷新获取新记录。' });
     pageRoot.appendChild(head.el);
     var decisionSelect = UI.selectInput({ testid: 'audit-decision', value: '', options: [
       { value: '', label: '全部决策' }
@@ -2153,7 +2157,8 @@
   }
 
   function aiPage(view, ctx) {
-    var head = UI.pageHeader({ title: 'AI 审批', sub: '仅对指定别名处理审批，现有权限与硬性拒绝始终生效。关闭此页面后，后台审批服务会继续运行。' });
+    var head = UI.pageHeader({ title: 'AI 审批', sub: '两个工具共用模型和后台服务。本页选择允许 AI 审批的' +
+      (state().tool === 'ssh' ? '服务器' : '数据库') + '别名。关闭页面后，后台服务会继续运行。' });
     head.setCount(null); view.appendChild(head.el);
     var root = UI.el('div'); view.appendChild(root);
     var config = null, alive = true, busy = false;

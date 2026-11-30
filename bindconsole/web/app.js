@@ -16,7 +16,9 @@
       label: 'SSH 控制台',
       resource: 'servers',
       listRoute: '#/servers',
-      listLabel: '服务器'
+      listLabel: '服务器',
+      terminalLabel: 'SSH 终端',
+      scopeLabel: 'SSH 管理'
     },
     db: {
       key: 'db',
@@ -24,7 +26,9 @@
       label: '数据库控制台',
       resource: 'databases',
       listRoute: '#/databases',
-      listLabel: '数据库'
+      listLabel: '数据库',
+      terminalLabel: 'SQL 终端',
+      scopeLabel: '数据库管理'
     }
   };
 
@@ -32,6 +36,7 @@
 
   var state = {
     tool: null,
+    unified: false,
     resource: null,
     setupRequired: true,
     setupRequiresToken: false,
@@ -93,6 +98,7 @@
       setupRequiresToken: data.setup_requires_token === true,
       authenticated: !!authenticated,
       tool: tool,
+      unified: Array.isArray(data.tools) && data.tools.indexOf('ssh') !== -1 && data.tools.indexOf('db') !== -1,
       resource: typeof data.resource === 'string' ? data.resource : null,
       pendingCount: typeof pending === 'number' ? pending : null,
       csrfToken: data.csrf_token || '',
@@ -105,6 +111,7 @@
     state.setupRequired = status.setupRequired;
     state.setupRequiresToken = status.setupRequiresToken === true;
     state.authed = status.authenticated;
+    state.unified = status.unified === true;
     if (typeof status.pendingCount === 'number') state.pendingCount = status.pendingCount;
     if (!state.tool && status.tool) setTool(status.tool);
     if (status.csrfToken) net.csrf = status.csrfToken;
@@ -207,6 +214,10 @@
     return TOOL_INFO[state.tool].listRoute;
   }
 
+  function workspaceLink(tool, route) {
+    return (state.unified ? '/' + tool + '/' : '') + '#/' + route;
+  }
+
   function isCurrent(epoch) { return epoch === routeEpoch; }
 
   function registerCleanup(fn) {
@@ -238,23 +249,17 @@
     silentRefresher = null;
 
     var route = currentRoute();
-    var target = null;
-    if (state.setupRequired) {
-      if (route !== 'setup') target = '#/setup';
-    } else if (!state.authed) {
-      if (route !== 'login') target = '#/login';
-    } else {
-      if (route === '' || route === 'login' || route === 'setup') {
-        target = defaultRoute();
-      } else if (route === 'servers' && state.tool === 'db') {
-        target = '#/databases';
-      } else if (route === 'databases' && state.tool === 'ssh') {
-        target = '#/servers';
-      } else if (ROUTES.indexOf(route) === -1) {
-        target = defaultRoute();
-      }
+    if (ROUTES.indexOf(route) === -1 || route === 'login' || route === 'setup') {
+      var home = defaultRoute();
+      if (location.hash !== home) { location.replace(home); return; }
     }
-    if (target) { location.replace(target); return; }
+    // Render authentication at the requested URL so a session deep link also survives a refresh.
+    if (state.setupRequired) route = 'setup';
+    else if (!state.authed) route = 'login';
+    else if ((route === 'servers' || route === 'databases') && route !== state.resource) {
+      location.replace(state.unified ? workspaceLink(route === 'servers' ? 'ssh' : 'db', route) : defaultRoute());
+      return;
+    }
 
     state.route = route;
     var appRoot = document.getElementById('app');
@@ -311,32 +316,17 @@
 
   function renderShell(root, route) {
     var info = toolInfo();
-    var navItems = state.tool === 'ssh'
-      ? [
-          { route: 'servers', label: '服务器' },
-          { route: 'terminals', label: 'SSH 终端' },
-          { route: 'approvals', label: '审批中心' },
-          { route: 'audit', label: '审计' },
-          { route: 'ai', label: 'AI 审批' }
-        ]
-      : [
-          { route: 'databases', label: '数据库' },
-          { route: 'terminals', label: 'SQL 终端' },
-          { route: 'approvals', label: '审批中心' },
-          { route: 'audit', label: '审计' },
-          { route: 'ai', label: 'AI 审批' }
-        ];
-
-    var nav = UI.el('nav', { 'class': 'nav', 'aria-label': '主导航' });
-    navItems.forEach(function (item) {
+    var nav = UI.el('nav', { 'class': state.unified ? 'nav unified-nav' : 'nav', 'aria-label': '主导航' });
+    function addLink(group, tool, name, label) {
+      var active = tool === state.tool && route === name;
       var link = UI.el('a', {
-        'class': 'nav-link' + (route === item.route ? ' active' : ''),
-        href: '#/' + item.route,
-        'data-testid': 'nav-' + item.route,
-        text: item.label
+        'class': 'nav-link' + (active ? ' active' : ''),
+        href: workspaceLink(tool, name),
+        'data-testid': 'nav-' + (state.unified && name === 'terminals' ? tool + '-' : '') + name,
+        'aria-current': active ? 'page' : null,
+        text: label
       });
-      if (route === item.route) link.setAttribute('aria-current', 'page');
-      if (item.route === 'approvals') {
+      if (name === 'approvals') {
         link.appendChild(UI.el('span', {
           'class': 'pending-badge',
           hidden: !state.pendingCount,
@@ -345,10 +335,26 @@
           title: '带审批的操作数'
         }));
       }
-      nav.appendChild(link);
+      group.appendChild(link);
+    }
+    (state.unified ? ['ssh', 'db'] : [state.tool]).forEach(function (tool) {
+      var workspace = TOOL_INFO[tool];
+      addLink(nav, tool, workspace.resource, workspace.listLabel);
+      addLink(nav, tool, 'terminals', workspace.terminalLabel);
     });
 
-    var brand = UI.el('a', { 'class': 'brand', href: info.listRoute }, [
+    var management = nav;
+    if (state.unified) {
+      management = UI.el('div', { 'class': 'nav-management', role: 'group', 'aria-label': info.scopeLabel }, [
+        UI.el('span', { 'class': 'nav-scope', text: info.scopeLabel })
+      ]);
+      nav.appendChild(management);
+    }
+    addLink(management, state.tool, 'approvals', '审批中心');
+    addLink(management, state.tool, 'audit', '审计');
+    addLink(management, state.tool, 'ai', 'AI 审批');
+
+    var brand = UI.el('a', { 'class': 'brand', href: workspaceLink(state.tool, info.resource) }, [
       UI.el('span', { 'class': 'brand-mark', text: 'b' }),
       UI.el('span', { text: 'bindconsole' }),
       toolChip()
@@ -368,24 +374,30 @@
   }
 
   function handleUnauthorized() {
-    if (!state.booted || currentRoute() === 'login' || currentRoute() === 'setup') return;
+    if (!state.booted || state.route === 'login' || state.route === 'setup') return;
     state.authed = false;
     state.pendingCount = 0;
     net.csrf = '';
     UI.toast('会话已过期，请重新登录', { tone: 'warn' });
-    navigate('#/login');
+    render();
   }
 
-  function logout() {
-    net.post('/api/logout', {}).catch(function () { /* 忽略：本地状态照样清 */ }).then(function () {
-      state.authed = false;
-      state.pendingCount = 0;
-      state.policy = null;
-      state.policyLoaded = false;
-      net.csrf = '';
-      UI.toast('已退出登录', { tone: 'info' });
-      navigate('#/login');
-    });
+  async function logout() {
+    try {
+      await net.fetch('/api/logout', { method: 'POST', body: {}, redirect401: false });
+    } catch (err) {
+      if (err.status !== 401) {
+        UI.errorToast({ message: '未能确认退出登录，请重试', hint: err.message });
+        return;
+      }
+    }
+    state.authed = false;
+    state.pendingCount = 0;
+    state.policy = null;
+    state.policyLoaded = false;
+    net.csrf = '';
+    UI.toast('已退出登录', { tone: 'info' });
+    navigate('#/login');
   }
 
   /* ---------- 轮询 ---------- */
@@ -454,9 +466,6 @@
       state.booted = true;
       net.setUnauthorizedHandler(handleUnauthorized);
       startPolling();
-      if (ROUTES.indexOf(currentRoute()) === -1) {
-        location.replace(defaultRoute());
-      }
       render();
     }).catch(function (err) {
       renderFatal('无法连接管理服务', (err && err.message ? err.message : '请求失败') +

@@ -7,6 +7,8 @@
   'use strict';
 
   var BC = (window.BC = window.BC || {});
+  var workspace = window.location.pathname.split('/')[1];
+  var mount = workspace === 'ssh' || workspace === 'db' ? '/' + workspace : '';
 
   var CSRF_HEADER = 'X-Bindconsole-CSRF';
   var CSRF_COOKIE_NAMES = ['bindconsole_csrf', 'csrf_token', 'bindconsole_csrf_token', 'csrf'];
@@ -102,7 +104,7 @@
 
   // 不带包络解析的底层请求（用于 CSRF 自救，避免递归）。
   function rawStatus() {
-    return fetch('/api/status', {
+    return fetch(mount + '/api/status', {
       method: 'GET',
       headers: { 'Accept': 'application/json' },
       credentials: 'same-origin',
@@ -126,7 +128,7 @@
     options = options || {};
     var method = (options.method || 'GET').toUpperCase();
     var query = buildQuery(options.query);
-    var url = path + query;
+    var url = mount + path + query;
     var redirect401 = options.redirect401 !== false;
 
     function attempt(isRetry) {

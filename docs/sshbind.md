@@ -63,7 +63,7 @@ sshbind exec --json --as-user root --batch demo-server 'id -u' 'uptime'
 
 别名的 sudo 策略决定允许、拒绝或申请人工批准。批准绑定当前批次、身份、连接与策略。批次接受命令参数，遇到非零退出码即停止。若需要根据输出临时决定下一条 root 命令，可在网页手动终端输入 `sudo -i`，以 `exit` 退出 root shell。手动终端的密码提示由操作者应答，隐藏输入不会进入记录。
 
-从「SSH 终端」选择 agent 会话即可旁观或回看。关闭网页标签后可在同一有效登录中重新打开手动终端；「结束会话」会关闭连接。命令行使用 `sshbind session close demo-server` 结束当前 agent 的会话。
+统一后台默认使用 `http://127.0.0.1:8790/`。从「SSH 终端」选择连接可手动操作，选择 agent 会话可旁观或回看。直接入口为 `/ssh/#/terminals`。关闭网页标签后可在同一有效登录中重新打开手动终端。「结束会话」会关闭连接。命令行使用 `sshbind session close demo-server` 结束当前 agent 的会话。
 
 服务器页「导入连接」先预览 Xshell `.xsh`/普通 ZIP、FinalShell SSH JSON 或 OpenSSH config，选择条目后补充凭据。
 可多选文件/选择目录/导入 ZIP 格式 `.xts`。提供一次 Xshell 主密码或源 Windows 身份后批量恢复支持版本的密码，不读取引用密钥文件、不执行代理/本地命令、不覆盖现有别名。

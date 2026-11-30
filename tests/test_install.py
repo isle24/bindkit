@@ -25,12 +25,15 @@ class InstallTests(unittest.TestCase):
 
     def test_clean_install_has_runnable_tools_and_console(self):
         self.install()
-        env = dict(os.environ, HOME=str(self.home))
+        env = dict(os.environ, HOME=str(self.home), BINDCONSOLE_HOME=str(self.home / '.bindconsole'))
         for name in ('sshbind', 'dbbind'):
             tool = self.home / '.local/bin' / name
             self.assertTrue(os.access(tool, os.X_OK))
             p = subprocess.run([str(tool), '--help'], env=env, capture_output=True, timeout=10)
             self.assertEqual(p.returncode, 0, p.stderr)
+            version = subprocess.run([str(tool), '--version'], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(version.returncode, 0, version.stderr)
+            self.assertEqual(version.stdout.strip(), name + ' ' + (ROOT / 'VERSION').read_text().strip())
         for name in ('bindkit_policy.py', 'bindkit_console.py', 'bindkit_sessions.py',
                      'bindkit_ssh_terminal.py', 'bindkit_db_terminal.py'):
             self.assertTrue((self.home / '.bindconsole/lib' / name).is_file())

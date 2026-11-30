@@ -32,6 +32,8 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))       # bindconsole/
@@ -1137,7 +1139,7 @@ class StartupErrorTests(unittest.TestCase):
         self.assertEqual(params[:5],
                          ["tool", "port", "handlers", "daemon", "open_browser"])
         self.assertEqual(bc.default_port("ssh"), 8790)
-        self.assertEqual(bc.default_port("db"), 8791)
+        self.assertEqual(bc.default_port("db"), 8790)
         self.assertTrue(bc.is_loopback("127.0.0.1"))
         self.assertFalse(bc.is_loopback("0.0.0.0"))
         self.assertFalse(bc.is_loopback("localhost"))
@@ -1229,6 +1231,332 @@ class StartupErrorTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 10. 两个控制台共存 / 共用密码
 # ---------------------------------------------------------------------------
+
+class UnifiedConsoleTests(ApiAssertionsMixin, unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="bindkit-unified-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.runtime = self.home / ".bindconsole"
+        self.web_root = self.runtime / "web"
+        write_web_root(self.web_root)
+        env = mock.patch.dict(os.environ, HOME=str(self.home), BINDCONSOLE_HOME=str(self.runtime))
+        env.start()
+        self.addCleanup(env.stop)
+        self.handlers = {tool: fake_handlers.make_fake_handlers(tool)[0] for tool in ("ssh", "db")}
+
+    def start(self, tool="ssh", **kwargs):
+        peer = "db" if tool == "ssh" else "ssh"
+        server, thread = start_server(tool, handlers=self.handlers[tool],
+                                      peer_handlers=self.handlers[peer], **kwargs)
+        self.addCleanup(stop_server, server, thread)
+        self.client = TestClient(server.server_address[1])
+        return server
+
+    def login(self):
+        self.assert_ok(self.client.post("/db/api/setup", {"password": PASSWORD}), 201)
+        self.client.csrf = self.assert_ok(
+            self.client.post("/ssh/api/login", {"password": PASSWORD}))["csrf_token"]
+
+    def test_one_listener_serves_scoped_pages_status_and_tools(self):
+        self.start(tool="db")
+        for scope, expected_tool in (("", "db"), ("/ssh", "ssh"), ("/db", "db")):
+            with self.subTest(scope=scope):
+                status = self.assert_ok(self.client.get(scope + "/api/status"))
+                self.assertEqual(status["tool"], expected_tool)
+                self.assertEqual(status["tools"], ["ssh", "db"])
+                self.assertNotIn(str(self.home), json.dumps(status))
+                self.assertIn('window.__BINDCONSOLE_TOOL__ = "%s"' % expected_tool,
+                              self.client.get(scope + "/").text)
+                self.assertEqual(self.client.get(scope + "/style.css").status, 200)
+                if scope:
+                    canonical = self.client.get(scope + "?view=1")
+                    self.assertEqual(canonical.header("Location"), scope + "/?view=1")
+                    self.assertIn(canonical.status, (301, 302, 307, 308))
+        self.assert_error(self.client.get("/ssh/api/servers"), "AUTH_REQUIRED", 401)
+        self.assert_error(self.client.get("/db/api/databases"), "AUTH_REQUIRED", 401)
+        self.login()
+        for scope, resource, other in (("ssh", "servers", "databases"), ("db", "databases", "servers")):
+            self.assertEqual(self.assert_ok(self.client.get("/%s/api/%s" % (scope, resource))),
+                             {resource: []})
+            self.assert_error(self.client.get("/%s/api/%s" % (scope, other)), "NOT_FOUND", 404)
+            self.assertIn(resource, self.assert_ok(self.client.get("/%s/api/policy" % scope)))
+            self.assertEqual(self.assert_ok(self.client.get("/%s/api/terminals" % scope)),
+                             {"sessions": []})
+        old_cookies = dict(self.client.cookies)
+        self.assert_error(self.client.post("/db/api/logout", csrf=None), "CSRF_MISSING", 403)
+        self.assert_ok(self.client.post("/db/api/logout"))
+        self.client.cookies = old_cookies
+        self.assert_error(self.client.get("/ssh/api/terminals"), "AUTH_REQUIRED", 401)
+
+    def test_active_request_keeps_its_tool_when_other_scope_is_served(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def list_servers():
+            entered.set()
+            release.wait(3)
+            return []
+
+        self.handlers["ssh"]["list"] = list_servers
+        self.start()
+        self.login()
+        responses = []
+        reader = TestClient(self.client.port)
+        reader.cookies = dict(self.client.cookies)
+        thread = threading.Thread(target=lambda: responses.append(reader.get("/ssh/api/servers")))
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(self.assert_ok(self.client.get("/db/api/databases")), {"databases": []})
+        finally:
+            release.set()
+            thread.join(4)
+        self.assertEqual(self.assert_ok(responses[0]), {"servers": []})
+
+    def test_keep_alive_resets_the_scope_and_consumes_the_redirect_request(self):
+        self.start()
+        connection = http.client.HTTPConnection("127.0.0.1", self.client.port, timeout=3)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/db", body=b"demo")
+        redirected = connection.getresponse()
+        self.assertEqual(redirected.status, 308)
+        redirected.read()
+        for path, tool in (("/db/api/status", "db"), ("/api/status", "ssh")):
+            connection.request("GET", path)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read())["data"]["tool"], tool)
+
+    def test_lan_setup_token_and_lockout_cover_both_scopes(self):
+        server = self.start(host="0.0.0.0", login_max_failures=2)
+        token = server.app.setup_token
+        self.assertTrue(token)
+        self.assert_error(self.client.post("/db/api/setup", {"password": PASSWORD}),
+                          "SETUP_TOKEN_REQUIRED", 403)
+        self.assert_ok(self.client.post("/db/api/setup", {"password": PASSWORD, "setup_token": token}), 201)
+        self.assertIsNone(server.app.setup_token)
+        self.assert_error(self.client.post("/ssh/api/login", {"password": "wrong"}), "INVALID_CREDENTIALS", 401)
+        self.assert_error(self.client.post("/db/api/login", {"password": "wrong"}), "LOGIN_LOCKED", 429)
+        self.assert_error(self.client.post("/api/login", {"password": PASSWORD}), "LOGIN_LOCKED", 429)
+
+    def test_scoped_import_body_limit_requires_authenticated_ssh_and_csrf(self):
+        self.start()
+        path = "/ssh/api/imports/preview"
+        self.assert_error(self.client.post(path, {}), "AUTH_REQUIRED", 401)
+        self.login()
+        self.assert_error(self.client.post(path, {}, csrf=None), "CSRF_MISSING", 403)
+        large = {"padding": "x" * bc.MAX_BODY_BYTES}
+        self.assert_error(self.client.post(path, large), "IMPORT_INVALID", 400)
+        for limited in ("/db/api/imports/preview", "/ssh/api/servers"):
+            response = self.client.post(limited, headers={"Content-Length": str(bc.MAX_BODY_BYTES + 1)})
+            self.assert_error(response, "PAYLOAD_TOO_LARGE", 413)
+
+    def test_scoped_approvals_and_access_log(self):
+        policy = fake_handlers.make_fake_policy()
+        policy.add_pending("ssh", "ssh-approval")
+        policy.add_pending("db", "db-approval")
+        self.start(policy=policy)
+        self.login()
+        for tool in ("ssh", "db"):
+            data = self.assert_ok(self.client.get("/%s/api/approvals" % tool))
+            self.assertEqual([a["id"] for a in data["approvals"]], [tool + "-approval"])
+        self.assert_error(self.client.post("/db/api/approvals/ssh-approval/reject", {}),
+                          "APPROVAL_NOT_FOUND", 404)
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.client.get("/db/%61pi/databases/private-alias?private=query")
+        self.assertIn("/db/api/databases/***", log.getvalue())
+        self.assertNotIn("private", log.getvalue())
+
+
+@unittest.skipUnless(hasattr(os, "fork"), "统一服务使用 POSIX 文件锁")
+class UnifiedStartupTests(ApiAssertionsMixin, unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="bindkit-launch-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.runtime = self.home / ".bindconsole"
+        env = mock.patch.dict(os.environ, HOME=str(self.home), BINDCONSOLE_HOME=str(self.runtime))
+        env.start()
+        self.addCleanup(env.stop)
+        write_web_root(self.runtime / "web")
+        policy = mock.patch.object(bc, "_load_policy_module", return_value=(fake_handlers.make_fake_policy(), None))
+        policy.start()
+        self.addCleanup(policy.stop)
+        self.port = free_port()
+
+    def programs(self, directory, repository=False):
+        commands = {}
+        for tool, name in bc.TOOL_PROGRAMS.items():
+            path = directory / name / name if repository else directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                "import sys\nVERSION = %r\n"
+                "def build_console_handlers():\n"
+                "    return {'resource': %r, 'list': lambda: [sys.modules[__name__].__file__],\n"
+                "            'config_context': lambda previous=None: {}, 'terminal_cli': __file__}\n"
+                % (bc.KERNEL_VERSION, bc.DEFAULT_RESOURCES[tool]), encoding="utf-8")
+            commands[tool] = path
+        return commands
+
+    def launch(self, tool, commands, **kwargs):
+        handlers = {"list": lambda: [], "resource": bc.DEFAULT_RESOURCES[tool],
+                    "config_context": lambda previous=None: {}}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            rc = bc.run_unified_console(tool, cli=commands[tool], handlers=handlers,
+                                        port=kwargs.pop("port", self.port), **kwargs)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_reuses_same_daemon_and_refuses_other_installation_or_bind(self):
+        commands = self.programs(self.home / "commands")
+        self.assertIsNone(bc.running_console_url())
+        rc, message, error = self.launch("ssh", commands, daemon=True)
+        self.assertEqual(rc, 0, error)
+        run_dir = self.runtime / "run"
+        pid_file = run_dir / "bindconsole.pid"
+        pid = int(pid_file.read_text("ascii"))
+        try:
+            client = TestClient(self.port)
+            self.assertEqual(self.assert_ok(client.get("/db/api/status"))["tools"], ["ssh", "db"])
+            self.assert_ok(client.post("/api/setup", {"password": PASSWORD}), 201)
+            self.assert_ok(client.post("/api/login", {"password": PASSWORD}))
+            self.assertEqual(self.assert_ok(client.get("/db/api/databases"))["databases"],
+                             [str(commands["db"].resolve())])
+            url = "http://127.0.0.1:%d/" % self.port
+            self.assertEqual(bc.running_console_url(), url)
+            self.assertEqual(message.count(url), 1)
+            rc, message, error = self.launch("db", commands)
+            self.assertEqual(rc, 0, error)
+            self.assertEqual(message.count(url), 1)
+            self.assertEqual(int(pid_file.read_text("ascii")), pid)
+            self.assertEqual([p.name for p in run_dir.glob("*.pid")], ["bindconsole.pid"])
+            self.assertEqual([p.name for p in run_dir.glob("*.log")], ["bindconsole.log"])
+            self.assertEqual(self.launch("ssh", commands, port=free_port(), daemon=True)[0], 1)
+            self.assertEqual(self.launch("db", commands, host="0.0.0.0", daemon=True)[0], 1)
+            self.assertIn("拒绝绑定非局域网地址", self.launch("db", commands, host="8.8.8.8")[2])
+            with mock.patch.object(bc.webbrowser, "open", return_value=False) as browser:
+                rc, message, error = self.launch("db", commands, open_browser=True)
+            self.assertEqual(rc, 0, error)
+            browser.assert_called_once_with(url)
+            self.assertEqual(message.count(url), 1)
+            other = self.programs(self.home / "second-install")
+            self.assertEqual(self.launch("db", other, daemon=True)[0], 1)
+            with mock.patch.dict(os.environ, BINDCONSOLE_HOME=str(self.home / "other-runtime")):
+                self.assertEqual(self.launch("db", commands, daemon=True)[0], 1)
+            self.assertEqual(self.assert_ok(client.get("/api/status"))["tool"], "ssh")
+        finally:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+        self.assertIsNone(bc.running_console_url())
+        self.assertFalse(pid_file.exists())
+
+    def test_repository_layout_uses_sibling_and_rejects_missing_or_redirected_peer(self):
+        commands = self.programs(self.home / "source", repository=True)
+        path_tools = self.programs(self.home / "unrelated")
+        with mock.patch.dict(os.environ, PATH=str(path_tools["ssh"].parent)), \
+                mock.patch.object(bc, "_serve_forever", side_effect=lambda server: server.server_close()):
+            self.assertEqual(self.launch("db", commands)[0], 0)
+            commands["ssh"].unlink()
+            self.assertEqual(self.launch("db", commands)[0], 1)
+            commands["ssh"].symlink_to(path_tools["ssh"])
+            self.assertEqual(self.launch("db", commands)[0], 1)
+
+    def test_old_companion_cli_reports_a_version_mismatch(self):
+        commands = self.programs(self.home / "bin")
+        script = commands["db"].read_text().replace(repr(bc.KERNEL_VERSION), "'1.3.0'")
+        commands["db"].write_text(script)
+        with mock.patch.object(bc, "_serve_forever", side_effect=lambda server: server.server_close()):
+            rc, _, reason = self.launch("ssh", commands)
+        self.assertEqual(rc, 1)
+        self.assertIn("同一版本", reason)
+
+    def test_wildcard_open_and_approval_links_keep_the_same_browser_origin(self):
+        commands = self.programs(self.home / "bin")
+        loopback_url = "http://127.0.0.1:%d/" % self.port
+
+        def during_foreground(server):
+            self.assertEqual(bc.running_console_url(), loopback_url)
+            rc, message, error = self.launch("db", commands, host="0.0.0.0", open_browser=True)
+            self.assertEqual(rc, 0, error)
+            self.assertEqual(message.count(loopback_url), 1)
+
+        with mock.patch.object(bc.webbrowser, "open", return_value=True) as browser, \
+                mock.patch.object(bc, "_serve_forever", side_effect=during_foreground):
+            rc, banner, error = self.launch("ssh", commands, host="0.0.0.0", open_browser=True)
+        self.assertEqual(rc, 0, error)
+        self.assertEqual(banner.count(loopback_url), 1)
+        self.assertEqual(browser.call_args_list, [mock.call(loopback_url), mock.call(loopback_url)])
+
+    def test_reuse_respects_dbbind_project_extra_and_relative_sqlite_targets(self):
+        commands = self.programs(self.home / "bin")
+        shutil.copyfile(Path(ROOT).parent / "dbbind/dbbind", commands["db"])
+        project_a, project_b = self.home / "a", self.home / "b"
+        nested = project_a / "child"
+        nested.mkdir(parents=True)
+        project_b.mkdir()
+        origin = os.getcwd()
+        self.addCleanup(os.chdir, origin)
+
+        def db_config(project, local_file):
+            (project / ".dbbind.json").write_text(json.dumps({
+                "databases": {"same": {"engine": "sqlite", "file": str(local_file)}}
+            }))
+
+        db_config(project_a, project_a / "data.sqlite")
+        db_config(project_b, project_b / "data.sqlite")
+        os.chdir(project_a)
+        rc, _out, error = self.launch("ssh", commands, daemon=True)
+        self.assertEqual(rc, 0, error)
+        pid = int((self.runtime / "run/bindconsole.pid").read_text())
+        try:
+            os.chdir(nested)
+            self.assertEqual(self.launch("ssh", commands)[0], 0)
+            os.chdir(project_b)
+            with mock.patch.object(bc.webbrowser, "open", return_value=True) as browser:
+                rc, _out, reason = self.launch("ssh", commands, open_browser=True)
+            self.assertEqual(rc, 1)
+            self.assertIn("数据库配置", reason)
+            self.assertIn("http://127.0.0.1:%d/" % self.port, reason)
+            browser.assert_not_called()
+            os.chdir(project_a)
+            with mock.patch.dict(os.environ, DBBIND_CONFIG=str(project_b / ".dbbind.json")):
+                self.assertEqual(self.launch("ssh", commands)[0], 1)
+            db_config(project_a, "relative.sqlite")
+            os.chdir(nested)
+            self.assertEqual(self.launch("ssh", commands)[0], 1)
+            # dbbind discovers project files again on each request.
+            (project_a / ".dbbind.json").unlink()
+            (project_b / ".dbbind.json").unlink()
+            os.chdir(project_b)
+            self.assertEqual(self.launch("ssh", commands)[0], 0)
+            db_config(project_a, project_a / "new.sqlite")
+            self.assertEqual(self.launch("ssh", commands)[0], 1)
+        finally:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+
+    def test_unrelated_listener_and_stale_registration_are_refused(self):
+        commands = self.programs(self.home / "bin")
+        with mock.patch.object(bc, "_serve_forever", side_effect=lambda server: server.server_close()):
+            self.assertEqual(self.launch("ssh", commands)[0], 0)
+        with socket.socket() as foreign:
+            foreign.bind(("127.0.0.1", self.port))
+            foreign.listen(1)
+            rc, _out, error = self.launch("db", commands, daemon=True)
+            self.assertEqual(rc, 1)
+            self.assertIn("占用", error)
+        self.assertIsNone(bc.running_console_url())
+
+    def test_idle_registration_readers_never_appear_as_a_running_service(self):
+        commands = self.programs(self.home / "bin")
+        with mock.patch.object(bc, "_serve_forever", side_effect=lambda server: server.server_close()):
+            self.assertEqual(self.launch("ssh", commands)[0], 0)
+            record = self.runtime / "run" / "bindconsole.json"
+            with record.open() as reader:
+                bc.fcntl.flock(reader, bc.fcntl.LOCK_SH)
+                self.assertIsNone(bc.running_console_url())
+
 
 class SharedConsoleTests(unittest.TestCase):
     def setUp(self):

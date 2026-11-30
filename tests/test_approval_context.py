@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +38,16 @@ class ApprovalContextTests(unittest.TestCase):
 
     def test_root_plan_requires_approval_even_without_sudo_text(self):
         self.assertEqual(self.gate()['decision'], 'ask')
+
+    def test_each_approval_links_to_its_workspace_on_the_running_console(self):
+        self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
+        console = SimpleNamespace(running_console_url=lambda: 'http://127.0.0.1:18500/')
+        with patch.dict('sys.modules', {'bindkit_console': console}):
+            ssh = self.gate()
+            sql = self.p.gate_db('demo', 'UPDATE items SET n=1', 'sqlite', 'main', True)
+        for tool, gate in [('ssh', ssh), ('db', sql)]:
+            self.assertEqual(gate['decision'], 'ask')
+            self.assertIn('http://127.0.0.1:18500/' + tool + '/#/approvals', gate['hint'])
 
     def test_batch_redacts_each_step_and_keeps_the_raw_fingerprint(self):
         commands = ['export token=fixture-sensitive', 'pwd', 'printf "last step"',

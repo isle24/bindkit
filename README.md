@@ -6,14 +6,14 @@
 
 **把 SSH 和数据库连接绑定为别名，让你和 AI agent 使用同一套 CLI、Web 管理与人工审批。**
 
-BindKit is a local SSH/database alias manager with JSON output, web consoles and human approvals.
+BindKit is a local SSH/database alias manager with JSON output, a shared web console and human approvals.
 It runs on macOS and Linux with Python 3.9+; the core has no pip dependencies.
 
 | 工具 | 用途 |
 |---|---|
 | `sshbind` | Web 密码登录与钥匙串保存，私钥/SSH agent 认证，显式公钥绑定，会话导入，远程执行 |
 | `dbbind` | MySQL、PostgreSQL、SQLite；配置文件管理；结构查询、SQL 执行、导出 |
-| Web 控制台 | 服务器/数据库管理、凭据编辑、会话导入、人工/AI 审批和分页审计 |
+| Web 控制台 | SSH 交互终端、SQL 查询、agent 会话实时旁观与回放、连接管理、审批和审计 |
 
 ## 一键安装
 
@@ -55,27 +55,28 @@ bash install-bindkit.sh
 安装指定版本 / 从源码安装：
 
 ```bash
-curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.0.0/install.sh | bash
+curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.4.0/install.sh | bash
 # 或下载/clone 本仓库后：
 bash install.sh
 ```
 
-升级时重新执行安装命令，然后重启已打开的控制台。自定义位置支持：
+升级时重新执行安装命令。从 v1.3.x 升级后，结束原来运行的 SSH 或数据库控制台，再运行一次 `sshbind --startserver` 或 `dbbind --startserver`。两个入口现在都使用 8790，原数据库书签可更新为 `http://127.0.0.1:8790/db/`。自定义位置支持：
 `bash install.sh --bin-dir "$HOME/bin" --console-dir "$HOME/.bindconsole"`。
 更改 console-dir 后，运行工具时也需设置 `BINDCONSOLE_HOME` 为该路径。
 SHA-256 检查检测下载损坏，不等同于独立签名；来源信任仍依赖 GitHub HTTPS 和本仓库发布权限。
 
 ## 快速开始
 
-先开本机 Web 后台，在页面中设置管理密码并导入连接：
+以下任一命令都能打开 SSH 和数据库共用的后台。
 
 ```bash
-sshbind --startserver --open    # http://127.0.0.1:8790
-dbbind --startserver --open     # http://127.0.0.1:8791
+sshbind --startserver --open
+# 也可以使用 dbbind --startserver --open
 ```
 
-两个后台可同时运行，资源分开管理，共用管理密码。任一后台登出会使两边旧会话失效。
-Ctrl-C 关闭前台服务；需要后台运行可加 `--daemon`，PID/日志位于 `~/.bindconsole/run/`。
+默认地址为 `http://127.0.0.1:8790/`。登录一次即可在「服务器」「SSH 终端」「数据库」「SQL 终端」之间切换。再次运行启动命令会显示同一后台的地址。SSH 与数据库分别使用各自的审批和策略，登出会同时结束两边的网页登录。
+数据库按服务的启动目录、`DBBIND_CONFIG` 和启动时的环境变量选择连接。从另一个数据库项目启动时，命令会提示已有后台的地址。要切换项目或加载新的数据库环境变量，先停止原服务，再从目标项目启动。
+前台服务用 Ctrl-C 退出。需要后台运行时可加 `--daemon`，PID 和日志位于 `~/.bindconsole/run/`。
 
 Web 中选择「密码登录」会直接使用该密码认证，验证成功后保存在本机系统钥匙串，不会自动安装公钥。后续通过 `sshbind exec` 自动取用密码；选择私钥则使用密钥认证。
 
@@ -97,7 +98,7 @@ sudo 优先使用单独保存的密码。没有单独配置时，受管执行会
 
 ### 连续终端
 
-打开 SSH 后台的「SSH 终端」或数据库后台的「SQL 终端」，选择一个已启用的别名即可连接。手动 SSH 终端支持方向键、Ctrl+C、窗口缩放和交互式 `sudo -i`。在审批策略为 `ask` 的服务器上，请在审批页批准这次手动终端后回到原页面重新连接。
+在统一后台打开「SSH 终端」或「SQL 终端」，选择一个已启用的别名即可手动输入命令或 SQL。也可以直接访问 `/ssh/#/terminals` 和 `/db/#/terminals`。手动 SSH 终端支持方向键、Ctrl+C、窗口缩放和交互式 `sudo -i`。在审批策略为 `ask` 的服务器上，请在 SSH 审批页批准这次手动终端后回到原页面连接。
 
 同一 Codex 聊天里的 `sshbind exec` 和 `dbbind exec` 自动续接该别名的会话。其他 agent 可以为每个会话设置稳定且独立的 `BINDKIT_AGENT_ID`。网页可实时旁观 agent，也可查看已结束的会话。SSH 与数据库的使用条件分别见 [SSH 使用指南](docs/sshbind.md) 和 [数据库指南](docs/dbbind.md)。
 
@@ -190,7 +191,6 @@ API key 只存系统钥匙串；只发送脱敏的本次命令/SQL 与必要目�
 
 ```bash
 sshbind --startserver --host 0.0.0.0
-dbbind --startserver --host 0.0.0.0
 ```
 
 终端会打印局域网地址，首次设置需输入终端的一次性 setup token。

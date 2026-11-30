@@ -49,7 +49,7 @@ Web 创建的连接参数可编辑，密码留空表示保留；SQLite file 的�
 
 ## SQL 终端
 
-在数据库后台选择「SQL 终端」和已启用的连接即可输入 SQL。同一 agent 连续调用 `dbbind exec` 会复用同一目标库的连接，事务和临时表可以跨调用保留。Codex 自动提供聊天标识，其他执行器可设置独立的 `BINDKIT_AGENT_ID`。不同 agent、实际数据库和项目配置分别建立会话。
+运行 `dbbind --startserver` 或 `sshbind --startserver` 后，登录 `http://127.0.0.1:8790/db/#/terminals`，选择已启用的数据库即可输入 SQL。同一 agent 连续调用 `dbbind exec` 会复用同一目标库的连接，事务和临时表可以跨调用保留。Codex 自动提供聊天标识，其他执行器可设置独立的 `BINDKIT_AGENT_ID`。不同 agent、实际数据库和项目配置分别建立会话。
 
 每次提交一条 SQL。网页每次提交选择只读、允许写入或允许 DDL，CLI 继续使用 `--write` 和 `--unsafe`。每条语句都要通过现有权限和审批。持续会话固定实际数据库，切库请重新选择目标。SQL 终端显示已提交的语句、查询结果或错误；网页可以只读旁观 agent 会话。使用 `dbbind session close ALIAS` 结束连接，未提交的事务按数据库自身的断开规则处理。
 

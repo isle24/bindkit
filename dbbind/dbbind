@@ -48,7 +48,7 @@ import time
 from datetime import datetime
 from urllib.parse import quote
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 PROG = "dbbind"
 
 # ---------------------------------------------------------------------------
@@ -604,9 +604,13 @@ def resolve_entry(alias, raw, sources, defaults, missing_env, unknown_fields=Non
         password = str(password)
 
     file_path = vals.get("file") or None
+    relative_file = None
     if engine == "sqlite" and file_path:
         if not (via_ssh or docker_exec):
-            file_path = os.path.abspath(os.path.expanduser(str(file_path)))
+            local_path = os.path.expanduser(str(file_path))
+            if not os.path.isabs(local_path):
+                relative_file = local_path
+            file_path = os.path.abspath(local_path)
         elif str(file_path).startswith("~"):
             warnings.append("远端 sqlite 路径不做 ~ 展开（由远端解释）：%s" % file_path)
 
@@ -645,6 +649,8 @@ def resolve_entry(alias, raw, sources, defaults, missing_env, unknown_fields=Non
         has_password = False
     entry = _make_entry(alias, vals, origin, config_file, warnings, missing_here,
                         defaults, reason is None, reason)
+    if relative_file is not None:
+        entry["_relative_sqlite_file"] = relative_file
     entry["usable_code"] = usable_code
     entry.update({
         "engine": engine, "host": host, "port": port, "user": user,
@@ -892,7 +898,8 @@ dbbind schema <别名>                  # 整库结构：表+列+索引
 
 `export` 与 `exec` 都检查策略；`--database` 按实际连接库检查。
 DB 审批绑定引擎、默认库和 SQL，跨库相同 SQL 不共用批准。
-Web 控制台：`dbbind --startserver`（默认 127.0.0.1:8791）；临时局域网导入可加
+使用 `dbbind --startserver` 或 `sshbind --startserver` 启动统一后台，默认 http://127.0.0.1:8790/。
+登录后打开「SQL 终端」，选择已启用的数据库即可输入 SQL 或旁观 agent 会话。临时局域网导入可加
 `--host 0.0.0.0`，首次设置需终端打印的一次性 token，用完关闭。
 
 ## 配置从哪来
@@ -3101,12 +3108,16 @@ def console_db_list():
                       for n in sorted(cfg["entries"])]}
 
 
-def console_db_get(name):
+def console_db_get(name, terminal_key=None):
     name = _console_validate_name(name)
     cfg = load_effective_config()
     if name not in cfg["entries"]:
         raise _console_fail("没有这个别名：%s" % name, "NOT_FOUND")
-    return _console_db_item(name, cfg["entries"][name], load_policy_module())
+    record = cfg["entries"][name]
+    if terminal_key is not None:
+        from bindkit_db_terminal import connection_proof
+        return {"usable": record["usable"], "proof": connection_proof(record, terminal_key)}
+    return _console_db_item(name, record, load_policy_module())
 
 
 def console_db_create(body):
@@ -3357,9 +3368,40 @@ def console_db_policy_put(body):
     return _console_policy_put(body)
 
 
+def console_db_config_context(previous=None):
+    """发现配置来源；复用另一目录的控制台前核对相对 SQLite 文件。"""
+    context = {kind: path for path, kind in config_sources() if kind in ("project", "extra")}
+    context["cwd"] = os.path.realpath(os.getcwd())
+    if previous is None or previous == context:
+        return context
+    original_dir = previous.get("cwd")
+    if not isinstance(original_dir, str):
+        return None
+    active_sources = {"project": find_project_config(original_dir), "extra": previous.get("extra")}
+    for kind, active in active_sources.items():
+        requested = context.get(kind)
+        if active == requested:
+            continue
+        if not active or not requested or os.path.realpath(active) != os.path.realpath(requested):
+            return None
+    if original_dir == context["cwd"]:
+        return context
+    try:
+        entries = load_effective_config()["entries"]
+    except DbbindError:
+        return None
+    for entry in entries.values():
+        relative = entry.get("_relative_sqlite_file")
+        if relative and os.path.realpath(os.path.join(original_dir, relative)) != os.path.realpath(entry["file"]):
+            return None
+    return context
+
+
 def build_console_handlers():
     """给 bindkit_console.run_console 的 handlers（CONTRACT §7.1.1 冻结形状）。"""
     return {
+        "config_context": console_db_config_context,
+        "terminal_target": console_db_get,
         "terminal_cli": os.path.abspath(__file__),
         "resource": "databases",
         "list": console_db_list,
@@ -3375,7 +3417,7 @@ def build_console_handlers():
 
 # ---- --startserver ---------------------------------------------------------
 
-DEFAULT_CONSOLE_PORT = 8791          # dbbind 控制台默认端口（sshbind 是 8790）
+DEFAULT_CONSOLE_PORT = 8790
 
 
 def _parse_startserver_args(argv):
@@ -3421,7 +3463,7 @@ def _parse_startserver_args(argv):
         i += 1
     if rest:
         die("USAGE", "--startserver 与其他子命令/参数互斥：%s" % " ".join(rest),
-            "用法：dbbind --startserver [--port 8791] [--host 127.0.0.1] "
+            "用法：dbbind --startserver [--port 8790] [--host 127.0.0.1] "
             "[--daemon] [--open]")
     if not saw:
         die("USAGE", "内部错误：未检测到 --startserver")
@@ -3443,24 +3485,14 @@ def start_console_mode(argv):
     if lib not in sys.path:
         sys.path.insert(0, lib)
     try:
-        from bindkit_console import run_console
+        from bindkit_console import run_unified_console
     except Exception as e:                     # noqa: BLE001
         sys.stderr.write("ERROR 加载 bindconsole 内核失败：%s\n"
                          "      重新安装：%s\n" % (e, BINDCONSOLE_INSTALL_CMD))
         return EXIT_ERR
     os.environ.setdefault("BINDCONSOLE_HOME", bindconsole_home())
-    try:
-        rc = run_console("db", port=port, handlers=build_console_handlers(),
-                         daemon=daemon, open_browser=open_browser, host=host)
-    except TypeError:
-        # 老内核没有 host 参数：回环模式退化成旧签名，非回环明确报错
-        if host not in ("127.0.0.1", "localhost", "::1"):
-            sys.stderr.write("ERROR 当前 bindconsole 内核不支持 --host（需要重新安装）：%s\n"
-                             "      重新安装：%s\n" % (host, BINDCONSOLE_INSTALL_CMD))
-            return EXIT_ERR
-        rc = run_console("db", port, build_console_handlers(),
-                         daemon=daemon, open_browser=open_browser)
-    return EXIT_OK if rc is None else int(rc)
+    return run_unified_console("db", cli=__file__, handlers=build_console_handlers(),
+                               port=port, host=host, daemon=daemon, open_browser=open_browser)
 
 
 
@@ -4101,8 +4133,8 @@ def build_parser():
                "  dbbind exec --json demo-mysql \"select 1\"\n"
                "  dbbind dbinfo demo-pg\n"
                "  dbbind doctor\n"
-               "  dbbind --startserver [--port 8791] [--host 127.0.0.1] [--daemon] [--open]\n"
-               "      # Web 控制台；--host HOST 监听地址（默认 127.0.0.1，局域网访问用 0.0.0.0）\n"
+               "  dbbind --startserver [--port 8790] [--host 127.0.0.1] [--daemon] [--open]\n"
+               "      # 启动 SSH 和 SQL 共用的 Web 控制台（默认 http://127.0.0.1:8790/）\n"
                % CONFIG_ENV,
         formatter_class=argparse.RawDescriptionHelpFormatter, parents=[common])
     p.add_argument("--version", action="store_true", help="显示版本（支持 --json）")

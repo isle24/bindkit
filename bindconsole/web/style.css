@@ -222,6 +222,16 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .nav-link:hover { background: var(--panel-3); color: var(--text); text-decoration: none; }
 .nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
+.nav-management {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 6px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+.nav-scope { margin-right: 3px; color: var(--text-2); font-size: 12px; white-space: nowrap; }
+
 .pending-badge {
   display: inline-flex;
   align-items: center;
@@ -392,6 +402,7 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .data-table tbody tr:hover { background: color-mix(in srgb, var(--panel-2) 60%, transparent); }
 
 .cell-name { font-weight: 600; white-space: nowrap; }
+.cell-name .btn-link { font: inherit; padding: 3px 0; }
 .cell-mono { font-family: var(--mono); font-size: 12.5px; color: var(--text-2); word-break: normal; overflow-wrap: anywhere; }
 .cell-actions { text-align: right; white-space: nowrap; }
 .cell-actions .btn-link + .btn-link { margin-left: 2px; }
@@ -971,11 +982,14 @@ table.data-table { width: 100%; border-collapse: collapse; }
   .brand { order: 1; }
   .topbar-right { order: 2; margin-left: auto; }
   .nav { order: 3; flex-basis: 100%; margin-left: 0; }
+  .unified-nav { flex-wrap: wrap; }
   .main { padding: 20px 14px 56px; }
   .page-title { font-size: 19px; }
 }
 
 @media (max-width: 760px) {
+  .unified-nav .nav-link { padding-inline: 8px; }
+  .nav-management { flex-basis: 100%; margin-left: 0; padding-left: 8px; border: 0; }
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   .page-head { gap: 12px; }
   .page-actions { width: 100%; }

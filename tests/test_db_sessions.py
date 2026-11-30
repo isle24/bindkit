@@ -128,9 +128,10 @@ class DatabaseSessions(unittest.TestCase):
         self.configure({'engine': 'sqlite', 'file': str(self.file), 'read_only': False})
         self.policy.write_policy('db', {'version': 1, 'defaults': {'max_level': 'write',
             'approval': {'write': True}}})
-        app = SimpleNamespace(tool='db', runtime_dir=str(self.runtime),
-            handlers=self.cli.build_console_handlers(), secret=SecretStore(str(self.runtime / 'secret.json')),
-            call_handler=lambda name, alias: self.cli.console_db_get(alias))
+        handlers = self.cli.build_console_handlers()
+        app = SimpleNamespace(tool='db', runtime_dir=str(self.runtime), handlers=handlers,
+            secret=SecretStore(str(self.runtime / 'secret.json')),
+            call_handler=lambda verb, *args: handlers[verb](*args))
         app.secret.setup('fixture-console-session')
         login = SimpleNamespace(nonce='fixture-browser', expires_at=time.time() + 600)
         session = web_dispatch(app, login, 'POST', [], {'alias': 'fixture'}, {})

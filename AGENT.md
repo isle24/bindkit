@@ -67,7 +67,10 @@ imported ProxyCommand/LocalCommand, read referenced key paths, or overwrite an e
 Audit responses include server-side page counts and a snapshot token. Keep that token across pages;
 HTTP 409 means the log snapshot expired and the user should reload page one. A page is not the full history.
 
-Start local consoles with `sshbind --startserver` (8790) or `dbbind --startserver` (8791).
+Start the shared SSH and SQL console with either `sshbind --startserver` or `dbbind --startserver`.
+Both open the same service at `http://127.0.0.1:8790/` by default. After login, the user can
+open the SSH terminal at `/ssh/#/terminals` or the SQL editor at `/db/#/terminals`.
+Use the matching SSH or database approval link returned by the CLI when handing a request to the user.
 Expose LAN only at the user's request, with `--host 0.0.0.0`; close the server after import.
 First-time LAN setup requires the terminal's one-time token. Imported keys under `~/.ssh/sshbind/keys/`
 are persistent credentials, not disposable temporary files.

@@ -103,8 +103,12 @@ class Registry:
     def log_path(self, sid):
         return self.root / (sid + '.tty')
 
+    @staticmethod
+    def scope(options):
+        return _digest(json.dumps(options, sort_keys=True, separators=(',', ':')))
+
     def session(self, tool, cli, alias, mode, owner, options):
-        scope = _digest(json.dumps(options, sort_keys=True, separators=(',', ':')))
+        scope = self.scope(options)
         with closing(self.connect()) as db:
             db.execute('BEGIN IMMEDIATE')
             found = db.execute("""SELECT * FROM sessions WHERE tool=? AND alias=? AND mode=?
@@ -243,6 +247,22 @@ def _integer(value, minimum, maximum):
     return value
 
 
+def _web_session_options(app, login, alias):
+    options = {'web_epoch': app.secret.session_epoch(), 'web_expires_at': login.expires_at}
+    if 'terminal_target' in app.handlers:
+        # A project can resolve the same database alias to another file, server or account.
+        # Store a keyed proof in the session options so the client credentials stay private.
+        key = hmac.new(app.secret.session_secret(), b'bindkit-web-db:' + login.nonce.encode(),
+                       hashlib.sha256).hexdigest()
+        resource = app.call_handler('terminal_target', alias, key)
+        options['db_target'] = resource['proof']
+    else:
+        resource = app.call_handler('get', alias)
+    if not resource.get('usable'):
+        raise SessionError('CONNECTION_UNAVAILABLE', '请先验证并启用连接。', 409)
+    return options
+
+
 def web_dispatch(app, login, method, parts, body, query):
     registry = Registry(app.runtime_dir)
     owner = _digest(login.nonce)
@@ -254,13 +274,10 @@ def web_dispatch(app, login, method, parts, body, query):
         if set(body) != {'alias'} or not isinstance(body['alias'], str):
             raise SessionError('INVALID_REQUEST', '请选择已有连接。')
         alias = body['alias']
-        resource = app.call_handler('get', alias)
-        if not resource.get('usable'):
-            raise SessionError('CONNECTION_UNAVAILABLE', '请先验证并启用连接。', 409)
+        options = _web_session_options(app, login, alias)
         cli = app.handlers.get('terminal_cli')
         if not cli:
             raise SessionError('UNSUPPORTED', '请更新终端程序。', 503)
-        options = {'web_epoch': app.secret.session_epoch(), 'web_expires_at': login.expires_at}
         row = registry.session(app.tool, cli, alias, 'web', owner, options)
         registry.request(row, 'open', {}, web_nonce=login.nonce)
         return registry.public(registry.get(app.tool, row['id']), owner)
@@ -290,6 +307,10 @@ def web_dispatch(app, login, method, parts, body, query):
         if not isinstance(body.get('sql'), str) or not body['sql'].strip() or any(
                 type(body[key]) is not bool for key in ('write', 'unsafe') if key in body):
             raise SessionError('INVALID_REQUEST', '请填写 SQL 并确认执行权限。')
+        if 'terminal_target' in app.handlers:
+            options = _web_session_options(app, login, row['alias'])
+            if row['scope'] != registry.scope(options):
+                raise SessionError('CONNECTION_CHANGED', '当前数据库连接已改变。请从数据库列表重新打开 SQL 编辑器。', 409)
     elif action != 'close' or body:
         raise SessionError('INVALID_REQUEST', '不支持的终端操作。')
     return registry.request(row, action, body, web_nonce=login.nonce)

@@ -238,7 +238,7 @@ def main():
         print('Add to your shell: export PATH=%s:"$PATH"' % shlex.quote(result['bin_dir']))
     if result['integrations']:
         print('Optional integration runtime: %s' % result['runtime'])
-    print('Start: sshbind --startserver  /  dbbind --startserver')
+    print('SSH and SQL console: http://127.0.0.1:8790/ (start with sshbind --startserver or dbbind --startserver)')
     print('Existing connections, credentials, policies and approvals were preserved.')
     if result['backups']:
         print('Previous code backed up beside replaced files (%d files).' % len(result['backups']))

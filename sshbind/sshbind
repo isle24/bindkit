@@ -50,6 +50,7 @@ from datetime import datetime
 # 路径与常量
 # ---------------------------------------------------------------------------
 
+VERSION = "1.4.0"
 BASE_DIR = os.path.join(os.path.expanduser("~"), ".ssh", "sshbind")
 KEYS_DIR = os.path.join(BASE_DIR, "keys")
 STATE_FILE = os.path.join(BASE_DIR, "servers.json")
@@ -1794,7 +1795,10 @@ def console_ssh_get(name):
     state = load_state()
     if name not in state["servers"]:
         raise _console_fail("没有这个服务器：%s" % name, "NOT_FOUND")
-    return _console_ssh_item(name, state["servers"][name], load_policy_module())
+    item = _console_ssh_item(name, state["servers"][name], load_policy_module())
+    vault = _extension_module("bindkit_vault")
+    item["keychain"] = vault.Vault().status() if vault else {"available": False}
+    return item
 
 
 def console_ssh_create(body):
@@ -2255,24 +2259,14 @@ def start_console_mode(argv):
     if lib not in sys.path:
         sys.path.insert(0, lib)
     try:
-        from bindkit_console import run_console
+        from bindkit_console import run_unified_console
     except Exception as e:                     # noqa: BLE001
         sys.stderr.write("ERROR 加载 bindconsole 内核失败：%s\n"
                          "      重新安装：%s\n" % (e, BINDCONSOLE_INSTALL_CMD))
         return 1
     os.environ.setdefault("BINDCONSOLE_HOME", bindconsole_home())
-    try:
-        rc = run_console("ssh", port=port, handlers=build_console_handlers(),
-                         daemon=daemon, open_browser=open_browser, host=host)
-    except TypeError:
-        # 老内核没有 host 参数：回环模式退化成旧签名，非回环明确报错
-        if host not in ("127.0.0.1", "localhost", "::1"):
-            sys.stderr.write("ERROR 当前 bindconsole 内核不支持 --host（需要重新安装）：%s\n"
-                             "      重新安装：%s\n" % (host, BINDCONSOLE_INSTALL_CMD))
-            return 1
-        rc = run_console("ssh", port, build_console_handlers(),
-                         daemon=daemon, open_browser=open_browser)
-    return 0 if rc is None else int(rc)
+    return run_unified_console("ssh", cli=__file__, handlers=build_console_handlers(),
+                               port=port, host=host, daemon=daemon, open_browser=open_browser)
 
 
 
@@ -2543,9 +2537,10 @@ def build_parser():
                "  sshbind adopt old --host 10.0.0.6 --identity ~/.ssh/id_ed25519\n"
                "\n本机 Web 控制台：\n"
                "  sshbind --startserver [--port 8790] [--host 127.0.0.1] [--daemon] [--open]\n"
-               "      # Web 控制台；--host HOST 监听地址（默认 127.0.0.1，局域网访问用 0.0.0.0）\n",
+               "      # 启动 SSH 和 SQL 共用的 Web 控制台（默认 http://127.0.0.1:8790/）\n",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("--version", action="version", version="%(prog)s " + VERSION)
     sub = p.add_subparsers(dest="cmd")
 
     a = sub.add_parser("add", help="绑定服务器（生成专属密钥并推送公钥）")

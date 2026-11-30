@@ -1383,8 +1383,7 @@ def finish_approval(tool, approval_id, lease_id, started):
     return ap
 
 
-def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, hint_prefix,
-                  reserve=False):
+def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserve=False):
     """审批流公共部分：命中已批准单→消费放行；否则复用/新建 pending 并返回 ask。"""
     now = _now()
     fp = fingerprint(tool, alias, action, target)
@@ -1435,13 +1434,19 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, hint_p
                     "无法创建审批单（审批目录不可写），已按 fail-closed 拒绝",
                     "检查 %s 的权限（应为 0700）" % _approvals_dir(tool))
     audit(tool, requester, alias, action, "ask", request_id=ap.get("id"), target=target)
+    try:
+        from bindkit_console import running_console_url
+        base = running_console_url()
+    except ImportError:
+        base = None
+    url = (base or "http://127.0.0.1:8790/") + tool + "/#/approvals"
     return {
         "decision": "ask",
         "code": "APPROVAL_REQUIRED",
         "request_id": ap.get("id"),
         "expires_at": ap.get("expires_at"),
         "message": message,
-        "hint": "%s；request_id: %s" % (hint_prefix, ap.get("id")),
+        "hint": "打开 %s 完成人工审批后原样重试。request_id: %s" % (url, ap.get("id")),
     }
 
 
@@ -1515,7 +1520,6 @@ def gate_ssh(alias, command, requester="ai", context=None):
             "ssh", alias, action, target, policy["approval_ttl_s"], requester,
             "检测到提权关键字（%s），该操作需要人工审批（服务器 %s）"
             % (word, alias),
-            "打开 http://127.0.0.1:8790 审批后重试同一命令",
             reserve=bool(context and (context.get("managed") or context.get("reserve"))))
     except Exception as e:                     # noqa: BLE001 —— 闸门绝不抛异常
         try:
@@ -1697,8 +1701,7 @@ def gate_db(alias, sql, engine, default_db, requested_write=False,
                                      ensure_ascii=False, sort_keys=True)
         return _ask_or_allow(
             "db", alias, required, approval_target, policy["approval_ttl_s"], requester,
-            "该操作需要人工审批（别名 %s / 等级 %s）" % (alias, required),
-            "打开 http://127.0.0.1:8791 审批后重试同一命令")
+            "该操作需要人工审批（别名 %s / 等级 %s）" % (alias, required))
     except Exception as e:                     # noqa: BLE001 —— 闸门绝不抛异常
         try:
             audit("db", requester, alias, "exec", "error", target=sql,

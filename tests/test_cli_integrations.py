@@ -191,7 +191,11 @@ class CLIIntegrationTests(unittest.TestCase):
         self.assertEqual(self.transport.call_args.kwargs['stdin_data'],b'\xff\x00data')
     def test_console_update_and_list_expose_only_safe_credential_status(self):
         self.ssh.console_ssh_update('demo',{'sudo_auth':'nopasswd','allowed_users':['app'],'note':'kept'})
-        row=self.ssh.console_ssh_get('demo')
+        with patch('bindkit_vault.Vault') as vault:
+            vault.return_value.status.return_value = {'available': True, 'backend': 'fixture'}
+            row = self.ssh.console_ssh_get('demo')
+            self.assertEqual(row['keychain'], {'available': True, 'backend': 'fixture'})
+            vault.return_value.get.assert_not_called()
         self.assertEqual(row['sudo_auth'],'nopasswd'); self.assertEqual(row['allowed_users'],['app'])
         self.assertNotIn('sudo_credential_ref',row); self.assertEqual(row['note'],'kept')
     def test_discovered_users_never_include_passwd_hash_or_unbounded_fields(self):

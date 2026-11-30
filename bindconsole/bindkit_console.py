@@ -5,9 +5,9 @@ bindkit_console — bindconsole 共享 Web 控制台内核（仅标准库，零�
 
 被 `sshbind --startserver` / `dbbind --startserver` 导入使用（契约 v1 §7.1）：
 
-    from bindkit_console import run_console
-    sys.exit(run_console("ssh", port=8790, handlers=handlers,
-                         daemon=args.daemon, open_browser=args.open))
+    from bindkit_console import run_unified_console
+    sys.exit(run_unified_console("ssh", cli=__file__, handlers=handlers,
+                                 daemon=args.daemon, open_browser=args.open))
 
 对外入口（冻结，CONTRACT §7.1.1）::
 
@@ -77,6 +77,8 @@ import errno
 import hashlib
 import ipaddress
 import hmac
+import importlib.machinery
+import importlib.util
 import inspect
 import json
 import mimetypes
@@ -93,8 +95,10 @@ import time
 import traceback
 import urllib.parse
 import webbrowser
+from contextlib import ExitStack
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from socketserver import TCPServer
 
 try:                                    # 仅 POSIX 用于枚举网卡 IPv4（LAN 模式）
@@ -106,11 +110,12 @@ except ImportError:                     # pragma: no cover - Windows
 # 常量
 # ---------------------------------------------------------------------------
 
-KERNEL_VERSION = "1.3.0"
+KERNEL_VERSION = "1.4.0"
 VERSION = KERNEL_VERSION                      # 兼容别名
 
 ALLOWED_TOOLS = ("ssh", "db")
-DEFAULT_PORTS = {"ssh": 8790, "db": 8791}
+DEFAULT_PORT = 8790
+DEFAULT_PORTS = dict.fromkeys(ALLOWED_TOOLS, DEFAULT_PORT)
 LOOPBACK_HOSTS = ("127.0.0.1", "::1")
 WILDCARD_HOSTS = ("0.0.0.0",)
 LAN_ALLOWED_HINT = ("允许：127.0.0.1（默认）、0.0.0.0（所有网卡）、::1、"
@@ -333,6 +338,10 @@ def _format_host_url(host, port):
     return "http://%s:%d/" % (host, int(port))
 
 
+def _local_console_url(host, port):
+    return _format_host_url("127.0.0.1" if host == "0.0.0.0" else host, port)
+
+
 def _access_urls_for(target, port):
     """给用户访问的 URL 列表（局域网模式列出全部可用 LAN URL）。"""
     if target.kind == "wildcard":
@@ -345,8 +354,14 @@ def _access_urls_for(target, port):
 # ---------------------------------------------------------------------------
 
 def default_port(tool):
-    """工具默认端口（契约 §2：ssh=8790, db=8791）。"""
+    """两个工具的控制台使用同一默认端口。"""
     return DEFAULT_PORTS.get(tool)
+
+
+def _runtime_dir(home=None):
+    if home is None and os.environ.get("BINDCONSOLE_HOME"):
+        return os.path.abspath(os.path.expanduser(os.environ["BINDCONSOLE_HOME"]))
+    return os.path.join(os.path.abspath(os.path.expanduser(home or "~")), ".bindconsole")
 
 
 def is_loopback(host):
@@ -414,11 +429,13 @@ def _redact_request_target(target):
     base = target.split("?", 1)[0].split("#", 1)[0]
     # 去掉控制字符（防日志注入），保留可见 ASCII/URL 字符
     base = "".join(ch for ch in base if 0x20 < ord(ch) < 0x7F) or "/"
-    if base.startswith("/api"):
-        segments = [seg for seg in base.split("/") if seg]
-        if len(segments) <= 2:
-            return "/" + "/".join(segments)
-        return "/" + "/".join(segments[:2]) + "/***"
+    segments = [seg for seg in urllib.parse.unquote(base).split("/") if seg]
+    scope = 1 if segments and segments[0] in ALLOWED_TOOLS else 0
+    if segments[scope:scope + 1] == ["api"]:
+        kept = segments[:scope + 2]
+        if len(segments) > len(kept):
+            kept.append("***")
+        return "/" + "/".join(urllib.parse.quote(seg, safe="*-._") for seg in kept)
     return base
 
 
@@ -1266,13 +1283,23 @@ def _fallback_append_audit(runtime_dir, tool, action, decision, alias=None,
 # Web 控制台应用（与 HTTP 层解耦，便于测试）
 # ---------------------------------------------------------------------------
 
+class ConsoleAuth:
+    """两个工具共享管理密码、登录限速、LAN 设置令牌与会话。"""
+
+    def __init__(self, runtime_dir, lan_mode, session_ttl_s, login_max_failures, login_lockout_s):
+        self.secret = SecretStore(os.path.join(runtime_dir, "secret.json"))
+        self.setup_token = secrets.token_urlsafe(12) if lan_mode and not self.secret.exists() else None
+        self.sessions = SessionManager(self.secret, ttl_s=session_ttl_s)
+        self.limiter = LoginLimiter(login_max_failures, login_lockout_s)
+
+
 class ConsoleApp:
     """一个控制台实例的全部状态与业务逻辑。"""
 
     def __init__(self, tool, port, handlers=None, host="127.0.0.1", home=None,
                  web_root=None, policy=None, login_max_failures=LOGIN_MAX_FAILURES,
                  login_lockout_s=LOGIN_LOCKOUT_S, session_ttl_s=SESSION_TTL_S,
-                 bind_target=None):
+                 bind_target=None, auth=None):
         if tool not in ALLOWED_TOOLS:
             raise ValueError("tool 必须是 'ssh' 或 'db'，收到：%r" % (tool,))
         self.tool = tool
@@ -1285,9 +1312,7 @@ class ConsoleApp:
         self.handlers = dict(handlers) if isinstance(handlers, dict) else {}
 
         self.home = os.path.abspath(os.path.expanduser(home)) if home else os.path.expanduser("~")
-        self.runtime_dir = (os.path.abspath(os.path.expanduser(os.environ["BINDCONSOLE_HOME"]))
-                            if home is None and os.environ.get("BINDCONSOLE_HOME")
-                            else os.path.join(self.home, ".bindconsole"))
+        self.runtime_dir = _runtime_dir(home)
         if tool == "ssh":
             self.tool_home = os.path.join(self.home, ".ssh", "sshbind")
         else:
@@ -1301,13 +1326,11 @@ class ConsoleApp:
                 hint="resource 只能是小写字母/数字/短横线，例如 servers 或 databases")
         self.resource = resource
 
-        self.secret = SecretStore(os.path.join(self.runtime_dir, "secret.json"))
-        # 防抢注（CONTRACT §2）：非回环首次启动生成一次性 setup token，只打印在终端
-        self.setup_token = None
-        if self.lan_mode and not self.secret.exists():
-            self.setup_token = secrets.token_urlsafe(12)
-        self.sessions = SessionManager(self.secret, ttl_s=session_ttl_s)
-        self.limiter = LoginLimiter(login_max_failures, login_lockout_s)
+        self.auth = auth or ConsoleAuth(self.runtime_dir, self.lan_mode, session_ttl_s,
+                                        login_max_failures, login_lockout_s)
+        self.secret = self.auth.secret
+        self.sessions = self.auth.sessions
+        self.limiter = self.auth.limiter
 
         # ---- 审批/审计后端：生产必须 bindkit_policy；policy=False 仅测试 ----
         self.test_only_policy_io = policy is False
@@ -1387,6 +1410,10 @@ class ConsoleApp:
         """访问 URL 列表（0.0.0.0 时列出全部局域网地址）。"""
         return _access_urls_for(self.bind_target, self.port)
 
+    @property
+    def setup_token(self):
+        return self.auth.setup_token
+
     def setup_requires_token(self):
         """非回环启动且尚未设置密码时，POST /api/setup 需要终端打印的一次性 token。"""
         return bool(self.setup_token) and not self.secret.exists()
@@ -1437,7 +1464,7 @@ class ConsoleApp:
         except ConsoleError:
             self.audit("setup", "deny", source=source)
             raise
-        self.setup_token = None          # 一次性 token：设置成功后立即作废
+        self.auth.setup_token = None
         self.audit("setup", "allow", source=source)
         return {"setup_required": False}
 
@@ -1560,7 +1587,7 @@ class ConsoleApp:
         return name
 
     def _audit_handler_call(self, verb, name, decision, detail=None):
-        if verb in ("list", "get", "policy_get", "users"):
+        if verb in ("list", "get", "terminal_target", "policy_get", "users"):
             return
         if verb in ("policy_put",):
             action = "policy.update"
@@ -1584,6 +1611,7 @@ class ConsoleApp:
         args_by_verb = {
             "list": [],
             "get": [name],
+            "terminal_target": [name, body],
             "create": [body],
             "update": [name, body],
             "delete": [name, body],
@@ -1713,8 +1741,9 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 64
 
-    def __init__(self, server_address, app):
+    def __init__(self, server_address, app, apps):
         self.app = app
+        self.apps = apps
         super().__init__(server_address, ConsoleRequestHandler)
 
     def server_bind(self):
@@ -1731,6 +1760,8 @@ class ConsoleHTTPServer(ThreadingHTTPServer):
 
     @property
     def url(self):
+        if self.apps:
+            return _local_console_url(self.app.host, self.server_port)
         urls = self.urls
         if urls:
             return urls[0]
@@ -1806,7 +1837,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
         if not token:
             return None
         try:
-            return self.server.app.sessions.verify(token)
+            return self.app.sessions.verify(token)
         except Exception:  # noqa: BLE001 —— 任何解析/密钥异常都按“未登录”处理
             return None
 
@@ -1927,6 +1958,17 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
         try:
             split = urllib.parse.urlsplit(self.path)
             decoded_path = urllib.parse.unquote(split.path or "/")
+            self.app = self.server.app
+            scope, slash, tail = decoded_path[1:].partition("/")
+            if scope in self.server.apps:
+                self.app = self.server.apps[scope]
+                if not slash and method == "GET":
+                    self._discard_body()
+                    location = "/%s/" % scope + ("?" + split.query if split.query else "")
+                    self._send_bytes(308, b"", "text/plain", head=head,
+                                     extra_headers={"Location": location})
+                    return
+                decoded_path = "/" + tail
             query = urllib.parse.parse_qs(split.query or "", keep_blank_values=True)
             self._request_body_limit = MAX_BODY_BYTES
             if method == 'POST' and decoded_path.rstrip('/') == '/api/imports/preview':
@@ -1940,7 +1982,8 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
                 except ConsoleError:
                     self.close_connection = True
                     raise
-                self._request_body_limit = MAX_IMPORT_BODY_BYTES
+                if self.app.tool == "ssh":
+                    self._request_body_limit = MAX_IMPORT_BODY_BYTES
             if method in ("POST", "PUT", "DELETE", "PATCH"):
                 self._body = self._parse_json_object(self._read_body_bytes())
             else:
@@ -1984,7 +2027,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
     # ---- API ----
 
     def _handle_api(self, method, head, decoded_path, query):
-        app = self.server.app
+        app = self.app
         if "\x00" in decoded_path:
             raise ConsoleError("PATH_INVALID", "路径非法", status=400)
         trimmed = decoded_path.rstrip("/")
@@ -2002,7 +2045,10 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
         if rest == ["status"]:
             self._require_method(method, ("GET",))
             session = self._session()
-            self._send_ok(200, app.status_data(session, source), head=head)
+            data = app.status_data(session, source)
+            if self.server.apps:
+                data["tools"] = list(ALLOWED_TOOLS)
+            self._send_ok(200, data, head=head)
             return
         if rest == ["setup"]:
             self._require_method(method, ("POST",))
@@ -2170,7 +2216,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
     def _handle_static(self, method, head, decoded_path):
         if method != "GET":
             self._method_not_allowed(("GET", "HEAD"))
-        result = self.server.app.resolve_static(decoded_path)
+        result = self.app.resolve_static(decoded_path)
         self._send_bytes(result["status"], result["body"], result["content_type"],
                          head=head)
 
@@ -2206,7 +2252,7 @@ def create_server(tool, port=None, handlers=None, host="127.0.0.1", home=None,
                   web_root=None, policy=None,
                   login_max_failures=LOGIN_MAX_FAILURES,
                   login_lockout_s=LOGIN_LOCKOUT_S,
-                  session_ttl_s=SESSION_TTL_S):
+                  session_ttl_s=SESSION_TTL_S, peer_handlers=None):
     """创建（并绑定）一个控制台 HTTP 服务器，不启动 serve_forever。
 
     测试/前端联调可传 ``port=0`` 取随机端口、``home=<临时目录>``、``policy=False``。
@@ -2222,14 +2268,18 @@ def create_server(tool, port=None, handlers=None, host="127.0.0.1", home=None,
     if port < 0 or port > 65535:
         raise ConsoleStartupError("端口超出范围（0..65535）：%d" % port)
 
-    app = ConsoleApp(tool, port, handlers=handlers, host=target.host,
-                     bind_target=target, home=home, web_root=web_root,
-                     policy=policy, login_max_failures=login_max_failures,
-                     login_lockout_s=login_lockout_s, session_ttl_s=session_ttl_s)
+    options = dict(bind_target=target, home=home, web_root=web_root, policy=policy,
+                   login_max_failures=login_max_failures, login_lockout_s=login_lockout_s,
+                   session_ttl_s=session_ttl_s)
+    app = ConsoleApp(tool, port, handlers=handlers, **options)
+    apps = {}
+    if peer_handlers is not None:
+        peer = "db" if tool == "ssh" else "ssh"
+        apps = {tool: app, peer: ConsoleApp(peer, port, handlers=peer_handlers, auth=app.auth, **options)}
     server_class = (ConsoleHTTPServerV6 if target.family == socket.AF_INET6
                     else ConsoleHTTPServer)
     try:
-        httpd = server_class((target.host, port), app)
+        httpd = server_class((target.host, port), app, apps)
     except OSError as exc:
         if exc.errno in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", -1)):
             raise ConsoleStartupError(
@@ -2248,25 +2298,31 @@ def create_server(tool, port=None, handlers=None, host="127.0.0.1", home=None,
         raise ConsoleStartupError(
             "绑定地址异常（请求 %r，实际 %r），拒绝启动" % (target.host, bound_host))
     app.port = int(httpd.server_address[1])
+    for mounted in apps.values():
+        mounted.port = app.port
     return httpd
 
 
 def _print_banner(httpd, daemon_info=None):
     app = httpd.app
-    urls = httpd.urls or ["http://127.0.0.1:%d/" % int(httpd.server_address[1])]
+    urls = httpd.urls
     lan_mode = app.bind_target.is_lan_mode
-    lines = ["bindconsole · %s Web 控制台" % app.program]
+    name = "SSH 与数据库" if httpd.apps else app.program
+    lines = ["bindconsole · %s Web 控制台" % name]
     if lan_mode:
         lines.append("  模式:      局域网（--host %s）" % app.bind_target.host)
         lines.append("  ⚠ 警告:    HTTP 明文传输，密码/密钥会经过局域网；"
                      "仅用于临时导入，用完 Ctrl-C 关闭")
         lines.append("  ⚠ 警告:    同网段设备均可访问登录页，"
                      "请勿在不可信网络 / 公网环境长期开启")
-        if app.bind_target.kind == "wildcard" and not urls:
-            lines.append("  警告:      未检测到本机局域网 IPv4 地址，当前仅本机可访问")
-        lines.append("  局域网地址:")
-        for url in urls:
-            lines.append("    %s" % url)
+        if app.bind_target.kind == "wildcard":
+            if httpd.apps or not urls:
+                lines.append("  本机地址:  %s" % _local_console_url(app.host, app.port))
+            if not urls:
+                lines.append("  警告:      未检测到本机局域网 IPv4 地址，当前仅本机可访问")
+        if urls:
+            lines.append("  局域网地址:")
+            lines.extend("    %s" % url for url in urls)
     else:
         lines.append("  地址:      %s" % urls[0])
     if daemon_info:
@@ -2274,7 +2330,7 @@ def _print_banner(httpd, daemon_info=None):
         lines.append("  日志:      %s" % daemon_info["log"])
         lines.append("  停止:      kill $(cat %s)" % daemon_info["pid_file"])
     else:
-        lines.append("  认证:      首次访问设置管理密码（两个控制台共用 ~/.bindconsole/secret.json）")
+        lines.append("  认证:      首次访问设置管理密码（SSH 与数据库共用）")
         lines.append("  停止:      Ctrl-C")
     if app.setup_requires_token():
         lines.append("")
@@ -2297,17 +2353,14 @@ def _print_startup_error(program, exc):
     sys.stderr.flush()
 
 
-def _open_browser(url, program):
+def _open_browser(url):
     try:
         opened = webbrowser.open(url)
     except Exception as exc:  # noqa: BLE001
         _warn("无法自动打开浏览器: %s" % exc)
-        open_note = "请手动打开 %s" % url
-    else:
-        open_note = None if opened else "请手动打开 %s" % url
-    if open_note:
-        sys.stdout.write("  %s\n" % open_note)
-        sys.stdout.flush()
+        opened = False
+    if not opened:
+        print("  请在浏览器中手动打开控制台地址", flush=True)
 
 
 def _serve_forever(httpd):
@@ -2342,18 +2395,24 @@ def _run_daemon(httpd, open_browser=False):
         return 1
     run_dir = os.path.join(app.runtime_dir, "run")
     _ensure_dir(run_dir, 0o700)
-    pid_file = os.path.join(run_dir, "%s.pid" % app.tool)
-    log_file = os.path.join(run_dir, "%s.log" % app.tool)
+    service = "bindconsole" if httpd.apps else app.tool
+    pid_file = os.path.join(run_dir, "%s.pid" % service)
+    log_file = os.path.join(run_dir, "%s.log" % service)
     read_fd, write_fd = os.pipe()
     pid = os.fork()
     if pid > 0:
         os.close(write_fd)
         try:
-            os.read(read_fd, 128)       # 等子进程完成 setsid/重定向/写 pid
+            ready = os.read(read_fd, 128)
         except OSError:
-            pass
+            ready = b""
         finally:
             os.close(read_fd)
+            httpd.server_close()       # 子进程保留监听套接字
+        if ready != b"ok\n":
+            _print_startup_error(app.program, ConsoleStartupError(
+                "后台进程启动失败", hint="请检查运行目录权限和日志 %s" % log_file))
+            return 1
         _print_banner(httpd, daemon_info={"pid": pid, "log": log_file,
                                           "pid_file": pid_file})
         return 0
@@ -2392,7 +2451,7 @@ def _run_daemon(httpd, open_browser=False):
         finally:
             os.close(write_fd)
         if open_browser:
-            _open_browser(httpd.url, app.program)
+            _open_browser(httpd.url)
         _serve_forever(httpd)
     except Exception:  # noqa: BLE001
         exit_code = 1
@@ -2412,12 +2471,138 @@ def _run_daemon(httpd, open_browser=False):
     os._exit(exit_code)
 
 
+def _console_cli_pair(tool, cli):
+    current = Path(cli).resolve()
+    if current.name != TOOL_PROGRAMS.get(tool) or not current.is_file():
+        raise ConsoleStartupError("启动程序与控制台工具不匹配", hint="请使用同一套安装的 sshbind 和 dbbind")
+    peer_tool = "db" if tool == "ssh" else "ssh"
+    name = TOOL_PROGRAMS[peer_tool]
+    peer = current.with_name(name)                       # 安装的 bin/ 或 commands/
+    if not peer.is_file() and current.parent.name == current.name:
+        peer = current.parent.parent / name / name       # 源码树的 <tool>/<tool>
+    if not peer.is_file() or peer.resolve() != peer:
+        raise ConsoleStartupError("找不到同一安装目录中的 %s 程序" % name,
+                                  hint="请重新安装完整的 BindKit 后再启动统一控制台")
+    return {tool: current, peer_tool: peer}
+
+
+def _load_console_handlers(path):
+    loader = importlib.machinery.SourceFileLoader("bindkit_console_" + path.name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    try:
+        loader.exec_module(module)
+        if getattr(module, "VERSION", None) != KERNEL_VERSION:
+            raise ValueError("版本不匹配")
+        handlers = module.build_console_handlers()
+        if not isinstance(handlers, dict) or not handlers.get("terminal_cli"):
+            raise TypeError("build_console_handlers")
+        return handlers
+    except Exception as exc:
+        sys.modules.pop(loader.name, None)
+        raise ConsoleStartupError("加载 %s 控制台接口失败（%s）" % (path.name, type(exc).__name__),
+                                  hint="请重新安装同一版本的 sshbind、dbbind 和 bindconsole") from None
+
+
+def _private_run_file(path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "r+", encoding="utf-8")
+
+
+def _active_registration(stream):
+    """服务就绪后独占此文件。共享探测只与服务冲突，读者之间互不影响。"""
+    try:
+        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            record = json.load(stream)
+            host = str(ipaddress.ip_address(record["host"]))
+            port = record["port"]
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError()
+            record["url"] = _local_console_url(host, port)
+            return record
+        except (KeyError, ValueError, TypeError):
+            raise ConsoleStartupError("无法读取活动控制台地址", hint="请检查原服务终端后重试") from None
+    return None
+
+
+def running_console_url():
+    """返回当前运行目录中活动统一服务的本机访问地址，供 CLI 审批链接使用。"""
+    if fcntl is None:
+        return None
+    try:
+        with open(Path(_runtime_dir()) / "run" / "bindconsole.json", encoding="utf-8") as stream:
+            record = _active_registration(stream)
+            return record["url"] if record else None
+    except (OSError, ConsoleStartupError):
+        return None
+
+
+def run_unified_console(tool, *, cli, handlers, port=None, daemon=False, open_browser=False,
+                        host="127.0.0.1"):
+    """从同一安装装入两个工具，一个运行目录只启动一个监听服务。"""
+    program = TOOL_PROGRAMS.get(tool, "bindconsole")
+    try:
+        paths = _console_cli_pair(tool, cli)
+        peer = paths["db" if tool == "ssh" else "ssh"]
+        origins = (KERNEL_VERSION, str(Path(__file__).resolve()), str(paths["ssh"]), str(paths["db"]),
+                   str(Path(sys.prefix).resolve()), str(Path.home().resolve()))
+        installation = hashlib.sha256(os.fsencode("\0".join(origins))).hexdigest()
+        port = DEFAULT_PORT if port is None else port
+        if fcntl is None:
+            raise ConsoleStartupError("统一控制台需要支持文件锁的 macOS 或 Linux")
+        runtime = Path(_runtime_dir())
+        run_dir = runtime / "run"
+        _ensure_dir(runtime)
+        _ensure_dir(run_dir)
+        with ExitStack() as service:
+            registration = service.enter_context(_private_run_file(run_dir / "bindconsole.json"))
+            # 串行发布监听地址。审批链接的只读查询不参与启动锁。
+            with _private_run_file(run_dir / "bindconsole.start.lock") as startup:
+                fcntl.flock(startup, fcntl.LOCK_EX)
+                active = _active_registration(registration)
+                if active:
+                    requested_host = _classify_bind_host(host).host
+                    if (active.get("installation"), active["host"], active["port"]) != (installation, requested_host, port):
+                        raise ConsoleStartupError("此运行目录已有控制台：%s" % active["url"],
+                                                  hint="请先停止原服务，再切换安装版本、绑定地址或端口")
+                peer_handlers = _load_console_handlers(peer)
+                db_handlers = handlers if tool == "db" else peer_handlers
+                config_context = db_handlers.get("config_context")
+                if not callable(config_context):
+                    raise ConsoleStartupError("缺少数据库配置来源接口", hint="请重新安装同一版本的 BindKit")
+                db_context = config_context(active.get("db_context") if active else None)
+                if active and db_context is None:
+                    raise ConsoleStartupError("已运行的控制台使用其他数据库配置：%s" % active["url"],
+                                              hint="请从原数据库配置目录和环境打开，或先停止原服务再切换")
+                if not active:
+                    httpd = service.enter_context(create_server(tool, port=port, handlers=handlers, host=host,
+                                                               peer_handlers=peer_handlers))
+                    registration.truncate(0)
+                    json.dump({"installation": installation, "host": httpd.app.host, "port": httpd.app.port,
+                               "db_context": db_context}, registration)
+                    registration.flush()
+                    fcntl.flock(registration, fcntl.LOCK_EX)
+            if active:
+                print("BindKit 统一控制台已运行：%s\n数据库连接沿用服务启动时的环境变量。" % active["url"],
+                      flush=True)
+                if open_browser:
+                    _open_browser(active["url"])
+                return 0
+            return _run_bound_server(httpd, daemon, open_browser)
+    except (ConsoleStartupError, OSError, ValueError) as exc:
+        _print_startup_error(program, exc if isinstance(exc, ConsoleStartupError) else ConsoleStartupError(str(exc)))
+        return 1
+
+
 def run_console(tool, port=None, handlers=None, daemon=False, open_browser=False,
                 host="127.0.0.1", home=None, web_root=None):
     """统一启动入口（CONTRACT §7.1.1 冻结）。
 
     :param tool: ``"ssh"`` 或 ``"db"``
-    :param port: 默认 ssh=8790 / db=8791
+    :param port: SSH 与数据库均默认 8790
     :param handlers: 工具侧回调 dict，见模块 docstring
     :param daemon: 后台运行（fork + setsid，pid/log 在 ~/.bindconsole/run/）
     :param open_browser: 启动后自动打开浏览器
@@ -2436,12 +2621,17 @@ def run_console(tool, port=None, handlers=None, daemon=False, open_browser=False
         _print_startup_error(program, ConsoleStartupError(str(exc)))
         return 1
 
+    return _run_bound_server(httpd, daemon, open_browser)
+
+
+def _run_bound_server(httpd, daemon, open_browser):
+    program = httpd.app.program
     if daemon:
         return _run_daemon(httpd, open_browser=open_browser)
 
     _print_banner(httpd)
     if open_browser:
-        _open_browser(httpd.url, program)
+        _open_browser(httpd.url)
     try:
         _serve_forever(httpd)
     finally:
@@ -2460,7 +2650,7 @@ def main(argv=None):
         description="bindconsole 共享 Web 控制台内核（开发调试入口；生产由 sshbind/dbbind --startserver 调用）")
     parser.add_argument("--tool", choices=ALLOWED_TOOLS, default="ssh")
     parser.add_argument("--port", type=int, default=None,
-                        help="默认 ssh=8790 / db=8791")
+                        help="默认 8790")
     parser.add_argument("--daemon", action="store_true", help="后台运行")
     parser.add_argument("--open", dest="open_browser", action="store_true",
                         help="启动后自动打开浏览器")
@@ -2478,9 +2668,9 @@ def main(argv=None):
 
 
 __all__ = [
-    "run_console", "create_server", "main",
+    "run_unified_console", "running_console_url", "run_console", "create_server", "main",
     "ConsoleError", "ConsoleStartupError",
-    "KERNEL_VERSION", "VERSION", "DEFAULT_PORTS", "default_port", "is_loopback",
+    "KERNEL_VERSION", "VERSION", "DEFAULT_PORT", "DEFAULT_PORTS", "default_port", "is_loopback",
     "SESSION_COOKIE", "CSRF_COOKIE", "CSRF_HEADER", "SESSION_TTL_S",
     "PBKDF2_ITERATIONS", "MAX_BODY_BYTES", "TOOL_PROGRAMS",
     "BindTarget", "LOOPBACK_HOSTS", "WILDCARD_HOSTS", "LAN_ALLOWED_HINT",

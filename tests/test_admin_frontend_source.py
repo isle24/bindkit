@@ -49,6 +49,137 @@ const change=async(n,value)=>{n.value=value;await n.events.change({preventDefaul
 
 @unittest.skipUnless(shutil.which('node'), 'Node is required for frontend checks')
 class AdminFrontendTests(unittest.TestCase):
+    def test_logout_only_clears_the_session_after_success_or_unauthorized(self):
+        script = FRONTEND_HARNESS + r'''
+const originalRoute = '#/terminals?session=fixture';
+global.location = window.location = {pathname:'/db/', hash:originalRoute};
+window.addEventListener = document.addEventListener = () => {};
+document.readyState = 'loading';
+eval(fs.readFileSync('bindconsole/web/api.js', 'utf8'));
+eval(fs.readFileSync('bindconsole/web/app.js', 'utf8'));
+let status, unauthorized = 0;
+const calls = [], notices = [];
+BC.net.setUnauthorizedHandler(() => {unauthorized++;});
+UI.toast = (message, options) => notices.push({message, tone:options.tone});
+UI.errorToast = error => notices.push({message:error.message, tone:'error'});
+global.fetch = async (url, options) => {
+  calls.push([url, options.method]);
+  if (status === 0) throw new TypeError('fixture offline');
+  return {ok:status === 200, status, headers:{get:() => 'application/json'},
+    json:async () => status === 200 ? {ok:true, data:{authenticated:false, revoked:true}}
+      : {ok:false, error:{code:'HTTP_' + status}}};
+};
+(async () => {
+  const state = BC.app.state, policy = {defaults:{}};
+  for (status of [0, 500, 200, 401]) {
+    Object.assign(state, {authed:true, pendingCount:2, policy, policyLoaded:true});
+    location.hash = originalRoute; BC.net.csrf = 'fixture'; notices.length = 0;
+    await BC.app.logout(); await flush();
+    assert.equal(notices.length, 1);
+    if (status === 0 || status === 500) {
+      assert.equal(state.authed, true);
+      assert.equal(location.hash, originalRoute);
+      assert.equal(state.pendingCount, 2); assert.equal(state.policy, policy);
+      assert.equal(state.policyLoaded, true); assert.equal(BC.net.csrf, 'fixture');
+      assert.equal(notices[0].tone, 'error'); assert.match(notices[0].message, /重试/);
+    } else {
+      assert.equal(state.authed, false);
+      assert.equal(location.hash, '#/login');
+      assert.equal(state.pendingCount, 0); assert.equal(state.policy, null);
+      assert.equal(state.policyLoaded, false); assert.equal(BC.net.csrf, '');
+      assert.equal(notices[0].message, '已退出登录');
+    }
+  }
+  assert.equal(unauthorized, 0, 'logout should handle the already-expired case once');
+  assert.deepEqual(calls, Array(4).fill(['/db/api/logout','POST']));
+})().catch(error => {console.error(error); process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_api_keeps_requests_csrf_refresh_and_terminal_output_on_the_page_mount(self):
+        script = r'''
+const assert = require('assert');
+const fs = require('fs');
+const source = fs.readFileSync('bindconsole/web/api.js', 'utf8');
+global.document = {cookie: ''};
+(async () => {
+  for (const mount of ['/ssh', '/db', '']) {
+    global.window = {location: {pathname: mount + '/'}};
+    eval(source);
+    const calls = [];
+    global.fetch = async (url, options) => {
+      calls.push([options.method, url]);
+      const retry = calls.length === 1;
+      return {ok: !retry, status: retry ? 403 : 200, headers: {get: () => 'application/json'},
+        json: async () => retry ? {ok:false, error:{code:'CSRF_INVALID'}} : {ok:true, data:{}}};
+    };
+    const api = window.BC.net;
+    await api.post('/api/terminals', {alias:'fixture'});
+    await api.fetch('/api/terminals/session/output', {query:{offset:0, wait:1}});
+    assert.deepStrictEqual(calls, [
+      ['POST', mount + '/api/terminals'], ['GET', mount + '/api/status'],
+      ['POST', mount + '/api/terminals'], ['GET', mount + '/api/terminals/session/output?offset=0&wait=1']
+    ]);
+  }
+})().catch(error => {console.error(error); process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_terminal_deep_link_survives_setup_and_login_and_both_tools_are_visible(self):
+        script = FRONTEND_HARNESS + r'''
+const deepLink = '#/terminals?session=agent-history';
+const root = make('app');
+const events = {};
+global.location = window.location = {pathname:'/db/', hostname:'localhost', hash:deepLink,
+  replace(hash) {this.hash=hash; queueMicrotask(events.hashchange);}};
+window.addEventListener = (name, fn) => {events[name]=fn;};
+document.readyState = 'loading';
+document.documentElement = make('html');
+document.getElementById = () => root;
+document.querySelectorAll = () => [];
+document.addEventListener = () => {};
+global.setInterval = () => 1;
+net.syncCsrf = () => {};
+net.setUnauthorizedHandler = () => {};
+window.__BINDCONSOLE_TOOL__ = 'db';
+let status = {tool:'db', tools:['ssh','db'], setup_required:true, authenticated:false};
+handler = (method, path) => {
+  if (path === '/api/setup') status.setup_required = false;
+  if (path === '/api/login') status.authenticated = true;
+  return status;
+};
+let selected;
+BC.pages.terminals = () => {selected = new URLSearchParams(location.hash.split('?')[1]).get('session');};
+eval(fs.readFileSync('bindconsole/web/app.js', 'utf8'));
+(async () => {
+  await BC.app.boot(); await flush();
+  assert(find('setup-submit'));
+  find('setup-password').value = find('setup-confirm').value = 'fixture-only';
+  nodes.filter(n => n.tag === 'form').at(-1).events.submit({preventDefault(){}});
+  await flush();
+  assert(find('login-submit'));
+  find('login-password').value = 'fixture-only';
+  nodes.filter(n => n.tag === 'form').at(-1).events.submit({preventDefault(){}});
+  await flush();
+  assert.strictEqual(selected, 'agent-history');
+  const links = nodes.filter(n => n.tag === 'a' && n.attrs.class.includes('nav-link'));
+  for (const [label, href] of [
+    ['服务器','/ssh/#/servers'], ['SSH 终端','/ssh/#/terminals'],
+    ['数据库','/db/#/databases'], ['SQL 终端','/db/#/terminals']
+  ]) assert(links.some(link => link.textContent === label && link.attrs.href === href), label);
+  assert.deepStrictEqual(links.filter(n => n.attrs['aria-current'] === 'page').map(n => n.textContent), ['SQL 终端']);
+  nodes = [];
+  delete status.tools;
+  await BC.app.refreshStatus(); BC.app.render();
+  assert(!nodes.some(n => n.tag === 'a' && n.textContent === 'SSH 终端'));
+  assert(nodes.some(n => n.tag === 'a' && n.textContent === 'SQL 终端' && n.attrs.href === '#/terminals'));
+})().catch(error => {console.error(error); process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_human_terminal_and_batch_approvals_show_the_complete_scope(self):
         script = FRONTEND_HARNESS + r'''
 N.prototype.querySelectorAll = () => [];
@@ -210,7 +341,7 @@ async function mount(mode, writable) {
 const assert = require('assert');
 const fs = require('fs');
 global.document = {cookie: ''};
-global.window = {};
+global.window = {location: {pathname:'/'}};
 eval(fs.readFileSync('bindconsole/web/api.js', 'utf8'));
 const calls = [];
 global.fetch = async (url, options) => {
@@ -250,6 +381,12 @@ global.fetch = async (url, options) => {
     const count = opened.length;
     await click(ready);
     assert.deepStrictEqual(opened.slice(count), ['demo']);
+    if (tool === 'db') {
+      const alias = nodes.find(n => n.tag === 'button' && n.textContent === 'demo');
+      assert(alias, 'the database name should open its SQL editor');
+      await click(alias);
+      assert.deepStrictEqual(opened.slice(count), ['demo', 'demo']);
+    }
   }
   assert(!requests.some(request => request.method === 'post'));
 })().catch(error => { console.error(error); process.exitCode = 1; });
