@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.0 — 2026-12-03
+
+- Add Git remote management in the macOS console. Register an existing local checkout, select an HTTPS fetch or push target, and preview the account, URL matching and shared worktrees before applying repository-local Git rules.
+- Complete first authentication in Terminal with native Git and osxkeychain. The console's read test limits the helper to `get`, and only reports reference-read results. Unbinding removes managed Git config values and leaves Keychain items intact.
+- Cover account and path selection, stale configuration, rollback and noninteractive access with isolated Git configurations, a private loopback HTTPS fixture and a simulated Keychain helper. Reading an authenticated hosted repository through the real macOS Keychain still requires a local acceptance test.
+
 ## v1.4.1 — 2026-11-30
 
 - Review and decide a pending request directly in its SSH or SQL terminal. A single approval can open the operator's SSH terminal or submit the original SQL statement with its original permission flags.

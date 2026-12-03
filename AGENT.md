@@ -86,5 +86,11 @@ Expose LAN only at the user's request, with `--host 0.0.0.0`; close the server a
 First-time LAN setup requires the terminal's one-time token. Imported keys under `~/.ssh/sshbind/keys/`
 are persistent credentials, not disposable temporary files.
 
+On macOS, a human can bind existing HTTPS remotes under Git 远端 in the console. First login is
+for the human in a local terminal. Use ordinary Git afterwards. For noninteractive verification,
+use the selected private repository and the read command shown in the console. Never ask for
+passwords/tokens, call a helper to inspect credentials, or test by pushing. Public reads can be
+anonymous. A remote/cloud process does not share the local login keychain.
+
 For development, run `python3 scripts/test.py`. Tests must use isolated HOME directories and synthetic state.
 Do not access a developer's real servers, databases, credentials or approvals during tests.

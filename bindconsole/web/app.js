@@ -32,7 +32,7 @@
     }
   };
 
-  var ROUTES = ['setup', 'login', 'servers', 'databases', 'terminals', 'approvals', 'audit', 'ai'];
+  var ROUTES = ['setup', 'login', 'servers', 'databases', 'terminals', 'git', 'approvals', 'audit', 'ai'];
 
   var state = {
     tool: null,
@@ -342,6 +342,7 @@
       addLink(nav, tool, workspace.resource, workspace.listLabel);
       addLink(nav, tool, 'terminals', workspace.terminalLabel);
     });
+    addLink(nav, state.tool, 'git', 'Git 远端');
 
     var management = nav;
     if (state.unified) {

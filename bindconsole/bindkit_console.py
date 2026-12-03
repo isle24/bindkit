@@ -110,7 +110,7 @@ except ImportError:                     # pragma: no cover - Windows
 # 常量
 # ---------------------------------------------------------------------------
 
-KERNEL_VERSION = "1.4.1"
+KERNEL_VERSION = "1.5.0"
 VERSION = KERNEL_VERSION                      # 兼容别名
 
 ALLOWED_TOOLS = ("ssh", "db")
@@ -2119,6 +2119,18 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
                         error[key] = exc.details[key]
                 self._send_json(exc.status, {"ok": False, "error": error}, head=head)
                 return
+            self._send_ok(200, data, head=head)
+            return
+
+        if rest[:1] == ["git"]:
+            try:
+                from bindkit_git import GitError, web_dispatch
+            except ImportError:
+                raise ConsoleError("INTEGRATION_MISSING", "请更新本机 BindKit 的 Git 模块。", status=503) from None
+            try:
+                data = web_dispatch(app, session, method, rest[1:], self._body, source)
+            except GitError as exc:
+                raise ConsoleError(exc.code, exc.message, status=exc.status) from None
             self._send_ok(200, data, head=head)
             return
 

@@ -300,7 +300,7 @@
     view.appendChild(UI.el('h1', { 'class': 'auth-title', text: '登录' }));
     view.appendChild(UI.el('p', {
       'class': 'auth-sub',
-      text: state().unified ? '登录后可使用 SSH 和数据库工作区。' : '输入管理密码以进入 ' + info.product + ' 控制台。'
+      text: state().unified ? '登录后可管理 SSH、数据库和本地 Git 远端。' : '输入管理密码以进入 ' + info.product + ' 控制台。'
     }));
 
     var error = UI.formError();

@@ -13,7 +13,7 @@ It runs on macOS and Linux with Python 3.9+; the core has no pip dependencies.
 |---|---|
 | `sshbind` | Web 密码登录与钥匙串保存，私钥/SSH agent 认证，显式公钥绑定，会话导入，远程执行 |
 | `dbbind` | MySQL、PostgreSQL、SQLite；配置文件管理；结构查询、SQL 执行、导出 |
-| Web 控制台 | SSH 交互终端、SQL 查询、agent 会话实时观看、接管与回放、连接管理、审批和审计 |
+| Web 控制台 | SSH 交互终端、SQL 查询、agent 会话实时观看、接管与回放、连接管理、审批和审计，以及 macOS 上的 HTTPS Git 远端账号绑定 |
 
 ## 一键安装
 
@@ -55,7 +55,7 @@ bash install-bindkit.sh
 安装指定版本 / 从源码安装：
 
 ```bash
-curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.4.1/install.sh | bash
+curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.5.0/install.sh | bash
 # 或下载/clone 本仓库后：
 bash install.sh
 ```
@@ -97,6 +97,12 @@ Web 粘贴导入的私钥会保留在 `~/.ssh/sshbind/keys/`，不能作为临�
 在服务器的「编辑」中可以更换地址、端口、登录用户、登录密码或私钥，无需删除别名。
 密码连接可更新本机保存的登录密码，验证失败保留原连接。既有密钥连接的密码重绑和私钥替换仍需验证；旧密钥不自动吊销。
 sudo 优先使用单独保存的密码。没有单独配置时，受管执行会在 sudo 提示认证后使用该连接已验证并保存的登录密码。编辑时留空保留原值，勾选清除可移除独立的 sudo 密码。
+
+### Git 远端（macOS）
+
+在现有控制台打开 **Git 远端**，添加已 clone 仓库的工作树根目录，选择要绑定的非默认 HTTPS 目标和用户名，预览影响范围后确认。复制首次认证命令到本机终端，由本人输入 Git 服务允许的密码或 Token。凭据只由 Git 的 osxkeychain 保存在系统钥匙串。
+
+控制台关闭后，终端和同一 macOS 用户的本机 Codex 仍可直接使用标准 Git。页面提供只读测试和解绑。请用需要认证的私有测试仓库完成无交互读取验收，公开仓库可能匿名可读。详见 [从添加仓库到 Codex 验证与解绑](docs/git-remotes.md)。
 
 ### 连续终端
 
@@ -217,6 +223,7 @@ LAN 使用 HTTP 明文；在可信网络短时使用，导入后关闭。默认�
 |---|---|
 | `~/.local/bin/sshbind`、`dbbind` | CLI 程序 |
 | `~/.bindconsole/lib/`、`web/` | Web 内核与静态资源 |
+| `~/.bindconsole/git-remotes.json` | 显式登记的 Git 仓库、账号绑定和非秘密回滚信息 |
 | `~/.bindconsole/terminals/` | SSH 与 SQL 会话索引和可回看的终端记录 |
 | `~/.ssh/sshbind/` | 服务器记录、密钥、SSH 策略与审批 |
 | `~/.dbbind/` | 数据库配置/状态、策略、审批与指引 |

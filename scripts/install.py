@@ -20,6 +20,7 @@ CONSOLE_MODULES = (
     'bindkit_orchestration.py', 'bindkit_xshell_crypto.py', 'bindkit_pending.py',
     'bindkit_password.py', 'bindkit_askpass.py', 'bindkit_sessions.py',
     'bindkit_ssh_terminal.py', 'bindkit_db_terminal.py',
+    'bindkit_git.py', 'bindkit_git_repo.py', 'bindkit_git_read.py',
 )
 
 
@@ -110,13 +111,14 @@ def install(source, home, bin_dir=None, console_dir=None, data_dir=None,
                (source / 'dbbind/dbbind', command_dir / 'dbbind', 0o755)]
     for name in CONSOLE_MODULES:
         mapping.append((source / 'bindconsole' / name, console_dir / 'lib' / name, 0o644))
-    for name in ('index.html', 'style.css', 'api.js', 'ui.js', 'app.js', 'pages.js', 'terminals.js',
+    for name in ('index.html', 'style.css', 'api.js', 'ui.js', 'app.js', 'pages.js', 'terminals.js', 'git.js',
                  'vendor/xterm-6.0.0/xterm.js', 'vendor/xterm-6.0.0/xterm.css',
                  'vendor/xterm-6.0.0/LICENSE', 'vendor/addon-fit-0.11.0/addon-fit.js',
                  'vendor/addon-fit-0.11.0/LICENSE'):
         mapping.append((source / 'bindconsole/web' / name, console_dir / 'web' / name, 0o644))
     for name in ('VERSION', 'README.md', 'LICENSE', 'AGENT.md', 'requirements-integrations.txt'):
         mapping.append((source / name, data_dir / name, 0o644))
+    mapping.append((source / 'docs/git-remotes.md', data_dir / 'docs/git-remotes.md', 0o644))
     mapping.append((source / 'scripts/uninstall.py', data_dir / 'uninstall.py', 0o755))
     # Update only our unmodified managed guides; handwritten/edited guides belong to the user.
     for relative in ('.dbbind/AGENT.md', '.ssh/sshbind/AGENT.md'):

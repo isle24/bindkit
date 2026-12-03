@@ -50,7 +50,7 @@ from datetime import datetime
 # 路径与常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 BASE_DIR = os.path.join(os.path.expanduser("~"), ".ssh", "sshbind")
 KEYS_DIR = os.path.join(BASE_DIR, "keys")
 STATE_FILE = os.path.join(BASE_DIR, "servers.json")

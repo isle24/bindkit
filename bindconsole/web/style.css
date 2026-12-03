@@ -1212,3 +1212,28 @@ table.data-table { width: 100%; border-collapse: collapse; }
   .terminal-editor-actions .field-help { flex-basis: 100%; }
   .terminal-layout .btn, .terminal-layout .select { min-height: 40px; }
 }
+
+/* Repository paths, remote URLs and shell commands wrap at the panel edge. */
+.git-workspace, .git-detail, .git-bindings { display: grid; gap: 16px; min-width: 0; overflow-wrap: anywhere; }
+.git-workspace > :empty, .git-result:empty { display: none; }
+.git-picker { padding: 14px 16px; display: flex; align-items: flex-end; gap: 12px; }
+.git-picker .field { flex: 1; margin: 0; }
+.git-target { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 8px; }
+.git-target .mono-sm { min-width: 0; overflow-wrap: anywhere; }
+.git-guide { border-top: 1px solid var(--border); padding-top: 10px; }
+.git-guide summary { color: var(--text-2); font-size: 13px; font-weight: 600; cursor: pointer; }
+.git-guide p, .git-guide .git-command { margin-top: 10px; }
+.git-list { padding-left: 20px; margin: 6px 0 0; overflow-wrap: anywhere; }
+.git-bindings .section-title { margin-bottom: 0; }
+.git-bindings > .field-help { margin-top: -10px; }
+.git-binding { gap: 10px; }
+.git-command-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.git-command pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; padding: 8px 10px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 12px; user-select: all; }
+.git-result { font-size: 13px; }
+@media (max-width: 760px) {
+  .git-picker { flex-wrap: wrap; gap: 8px; }
+  .git-picker .field { flex-basis: 190px; }
+  .git-picker .select, .git-picker .btn, .git-detail td .btn { min-height: 40px; }
+  .git-target { justify-content: flex-end; }
+}

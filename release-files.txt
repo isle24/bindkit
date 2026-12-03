@@ -10,6 +10,9 @@ release-files.txt
 sshbind/sshbind
 dbbind/dbbind
 bindconsole/bindkit_console.py
+bindconsole/bindkit_git.py
+bindconsole/bindkit_git_repo.py
+bindconsole/bindkit_git_read.py
 bindconsole/bindkit_policy.py
 bindconsole/bindkit_admin.py
 bindconsole/bindkit_ai.py
@@ -33,6 +36,7 @@ bindconsole/web/ui.js
 bindconsole/web/app.js
 bindconsole/web/pages.js
 bindconsole/web/terminals.js
+bindconsole/web/git.js
 bindconsole/web/vendor/xterm-6.0.0/xterm.js
 bindconsole/web/vendor/xterm-6.0.0/xterm.css
 bindconsole/web/vendor/xterm-6.0.0/LICENSE
@@ -49,6 +53,7 @@ docs/sshbind.md
 docs/dbbind.md
 docs/security-model.md
 docs/administration.md
+docs/git-remotes.md
 docs/superpowers/specs/2026-10-28-import-reliability.md
 docs/superpowers/plans/2026-10-28-import-reliability.md
 docs/superpowers/plans/2026-10-20-approval-credentials-imports.md
@@ -93,3 +98,9 @@ tests/test_password_connections.py
 tests/test_password_cli.py
 tests/test_password_db_boundary.py
 docs/superpowers/specs/2026-10-30-password-connections.md
+tests/test_git_bindings.py
+tests/test_git_console.py
+tests/test_git_native.py
+tests/test_git_repo.py
+tests/test_git_read.py
+tests/test_git_frontend.py
