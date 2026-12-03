@@ -58,14 +58,18 @@ class NativeGitTests(unittest.TestCase):
                     if reject or self.headers.get('Authorization') != 'Basic ' + auth:
                         self.send_response(401)
                         self.send_header('WWW-Authenticate', 'Basic realm="fixture"')
+                        self.send_header('Content-Length', '0')
                         self.end_headers()
                         return
                     seen.append(user)
+                    payload = (('a' * 40 + '\trefs/heads/main\n') if path.endswith('/info/refs')
+                               else 'ref: refs/heads/main\n').encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/plain')
+                    # GnuTLS needs a framed response when the fixture closes its TLS socket.
+                    self.send_header('Content-Length', str(len(payload)))
                     self.end_headers()
-                    self.wfile.write((('a' * 40 + '\trefs/heads/main\n') if path.endswith('/info/refs')
-                                      else 'ref: refs/heads/main\n').encode())
+                    self.wfile.write(payload)
 
                 def log_message(self, fmt, *args):
                     pass
