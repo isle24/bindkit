@@ -1,6 +1,7 @@
 """SSH workers for a single bound alias. Web PTYs accept keys, agent shells accept commands."""
 import base64
 from contextlib import contextmanager
+from datetime import datetime
 import errno
 import fcntl
 import os
@@ -51,6 +52,8 @@ class SSHTerminal:
         self.private_key_end = {'out': None, 'err': None}
         self.banner = {'out': b'', 'err': b''}
         self.output_error = None
+        self.root_shell = None
+        self.root_id = self.root_until = None
 
     def _check_binding(self):
         if self.closed:
@@ -80,7 +83,77 @@ class SSHTerminal:
                 return False
         if self.mode == 'agent' and self.proc and self.proc.poll() is not None:
             self.close()
+        if self.root_shell and not self.root_shell.check_alive():
+            self.end_root()
+        if self.root_id and (time.time() >= self.root_until or
+                not self.policy.agent_root_authorized(self.policy.get_approval('ssh', self.root_id))):
+            self.close()
         return not self.closed
+
+    def end_root(self):
+        shell, self.root_shell = self.root_shell, None
+        shell.close()
+        self.policy.end_agent_root(shell.root_id, self.sid, self.alias, 'ai', 'Agent root shell 已关闭')
+        self.emit('\r\n[Agent 限时 root 已结束，恢复原登录身份]\r\n')
+
+    def _start_root(self, gate, timeout):
+        """Reserve one human decision for one verified login, separate from the restricted shell."""
+        shell = SSHTerminal(self.ssh, self.alias, 'agent', {'session_id': self.sid}, self.emit)
+        shell.root_id = gate['consumed_approval']
+        shell.root_until = datetime.fromisoformat(gate['agent_root_expires_at']).timestamp()
+        shell.binding, shell.revision = self.binding, self.revision
+        started = False
+        try:
+            shell._check_binding()
+            privilege = self.ssh._extension_module('bindkit_privilege', required=True)
+            vault = self.ssh._extension_module('bindkit_vault', required=True).Vault()
+            with self._transport() as transport:
+                started = None
+                result = privilege.execute_plan(self.ssh, self.server, {}, vault, transport=transport,
+                    login_shell=shell, record=self.record, timeout=min(timeout, shell.root_until - time.time()))
+                started = result['started']
+        finally:
+            try:
+                self.policy.finish_approval('ssh', shell.root_id, gate['approval_lease'], started)
+            except Exception:
+                shell.close()
+                raise SessionError('APPROVAL_FINALIZATION_FAILED', '授权状态保存失败，已关闭 root 连接，请核对记录。', 500) from None
+        if started is False:
+            return result
+        if started is None or not shell.check_alive():
+            self.policy.end_agent_root(shell.root_id, self.sid, self.alias, 'ai', '未能确认 root 连接，已结束授权')
+            if started is None:
+                return result
+            raise SessionError('AGENT_ROOT_ENDED', 'root 授权已结束或登录连接已关闭。', 409)
+        if self.root_shell:
+            self.end_root()
+        self.root_shell = shell
+        self.emit('[Agent 限时 root 至 ' + gate['agent_root_expires_at'] + ']\r\n')
+        return result
+
+    def run_root(self, command, source, data, timeout, *, login, gate=None):
+        start = time.monotonic()
+        self.record_command(command, 'root')
+        result = self._start_root(gate, timeout) if gate else {
+            'exit_code': 0, 'stdout': '', 'stderr': '', 'started': True, 'authenticated': True, 'error': None}
+        shell = self.root_shell
+        if shell and not login and result['started']:
+            self.policy.audit('ssh', 'ai', self.alias, 'agent_root_exec', 'allow', request_id=shell.root_id,
+                              target=command, note='root · ' + self.sid)
+            if command.strip() in ('exit', 'logout'):
+                self.end_root()
+            else:
+                rc, out, err = shell.run_shell(source, data, timeout)
+                result.update(exit_code=rc, stdout=out, stderr=err)
+                if shell.closed:
+                    self.end_root()
+        result.update(alias=self.alias, host=self.server['host'], user=self.server['user'], command=command,
+                      target_user='root', duration_ms=int((time.monotonic() - start) * 1000),
+                      persistent_shell=bool(self.root_shell))
+        if self.root_shell:
+            result['agent_root_expires_at'] = datetime.fromtimestamp(shell.root_until).astimezone().isoformat(timespec='seconds')
+        (shell or self).finish_output(result)
+        return result
 
     def handle(self, action, payload):
         self._check_binding()
@@ -348,8 +421,17 @@ class SSHTerminal:
         deadline = time.monotonic() + timeout
         code = None
         completed = set()
+        check_at = time.monotonic() + 1
         while sources:
             remaining = deadline - time.monotonic()
+            if self.root_id:
+                if time.monotonic() >= check_at or time.time() >= self.root_until:
+                    if not self.check_alive():
+                        self.output_error = {'code': 'AGENT_ROOT_ENDED', 'message': 'root 授权或连接已结束，请核对远端执行状态。'}
+                        code = 255
+                        break
+                    check_at = time.monotonic() + 1
+                remaining = min(remaining, 1, self.root_until - time.time())
             if remaining <= 0:
                 self.close()
                 self.output_error = {'code': 'EXECUTION_TIMEOUT', 'message': '命令超时，会话已结束，请核对已执行步骤。'}
@@ -429,6 +511,8 @@ class SSHTerminal:
 
     def close(self):
         self.closed = True
+        if self.root_shell:
+            self.end_root()
         self._stop_process()
         if self.reader and self.reader is not threading.current_thread():
             self.reader.join(timeout=1)

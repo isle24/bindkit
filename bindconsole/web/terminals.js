@@ -220,9 +220,16 @@
       list.querySelectorAll('button').forEach(btn => { btn.disabled = true; });
       UI.clear(feedback);
       feedback.appendChild(UI.el('p', { text: '正在处理审批单 ' + approval.id + '…' }));
-      const takeAgentInput = minutes > 0 && !resume && approval.requester === 'ai';
+      const grantRoot = action === 'grant-root';
+      const takeAgentInput = !grantRoot && minutes > 0 && !resume && approval.requester === 'ai';
       let heldBeforeApproval = false;
       try {
+        if (action === 'revoke') {
+          await net.post(path + '/approvals/' + encodeURIComponent(approval.id) + '/revoke', {});
+          UI.clear(feedback);
+          feedback.appendChild(UI.el('p', {text: '已撤销 Agent root。请核对执行中的命令结果。'}));
+          return;
+        }
         if (takeAgentInput) {
           try {
             await net.post(path + '/control', {action: 'take', minutes, approval_mode: 'manual'});
@@ -236,9 +243,10 @@
           }
           if (!live()) return;
         }
+        const body = grantRoot ? {resume: false, agent_root_minutes: minutes} : (action === 'approve' ? {resume} : {});
         const response = action === 'open'
           ? await net.post(path + '/open', { request_id: approval.id })
-          : await net.post(path + '/approvals/' + encodeURIComponent(approval.id) + '/' + action, action === 'approve' ? { resume } : {});
+          : await net.post(path + '/approvals/' + encodeURIComponent(approval.id) + '/' + (grantRoot ? 'approve' : action), body);
         if (!live()) return;
         const record = response && response.approval;
         if (!record || record.id !== approval.id || typeof response.resumed !== 'boolean' || (['open','resume'].includes(action) && !response.resumed) ||
@@ -250,7 +258,9 @@
           message = '已批准。' + (response.resumed ? (approval.action === 'terminal_open' ? '原 SSH 终端已连接。' :
             (ssh ? '原命令已执行，请查看终端输出。' : '原 SQL 已执行，请查看终端输出。')) : authorHint(approval));
         }
-        if (heldBeforeApproval) {
+        if (grantRoot) {
+          message = '已授权 Agent 使用 root ' + minutes + ' 分钟。' + authorHint(approval);
+        } else if (heldBeforeApproval) {
           message = '已批准一次，并开启 ' + minutes + ' 分钟手动免审。交还后，仍在等待的原调用会继续。已退出的调用需由原 Agent 重试。';
         } else if (minutes && response.resumed) {
           try {
@@ -282,6 +292,16 @@
     }
 
     function render(approval) {
+      if (approval.raw.agent_root_minutes) {
+        const active = approval.status === 'consumed';
+        list.appendChild(UI.el('div', {class: 'approval-actions'}, [
+          UI.el('strong', {text: 'Agent root ' + (active ? '使用中' : '已授权，等待连接') + ' · 截止 ' +
+              new Date(approval.expiresAt).toLocaleTimeString()}),
+          UI.button({label: '撤销 Agent root', variant: 'danger', small: true,
+            testid: 'revoke-root-' + approval.id, onClick: () => decide(approval, 'revoke')})
+        ]));
+        return;
+      }
       const card = BC.approvals.card(approval, getSession().id);
       const actions = UI.el('div', { 'class': 'approval-actions' });
       const resume = canResume(approval);
@@ -289,7 +309,7 @@
       const complete = BC.approvals.canApprove(approval, true);
       let hint = '';
       if (!uncertain.has(approval.id)) {
-        if (complete) {
+        if (complete && approval.action !== 'agent_root') {
           const opening = approval.action === 'terminal_open';
           const label = approved ? (opening ? '连接已批准的原终端' : '执行已批准的原操作') : (resume ? (opening ? '批准并连接' : '批准并执行') : '批准一次');
           actions.appendChild(UI.button({ label, variant: 'primary', small: true, testid: 'terminal-approve-' + approval.id,
@@ -307,6 +327,9 @@
           if (!resume) hint = authorHint(approval);
           else if (!ssh) hint = '按申请时的权限执行原 SQL。';
         } else if (!approval.scope && !['terminal_open', 'sudo_batch'].includes(approval.action)) hint = '授权目标不完整，请核对审批记录。';
+        if (complete && !approved && approval.raw.can_grant_agent_root && getSession().mode === 'agent') {
+          actions.appendChild(BC.approvals.agentRootButton(approval, minutes => decide(approval, 'grant-root', false, minutes)));
+        }
         if (!approved) actions.appendChild(UI.button({ label: '拒绝', variant: 'danger', small: true,
           testid: 'terminal-reject-' + approval.id, onClick: () => decide(approval, 'reject') }));
       } else hint = '处理结果未确认，请核对终端输出与审批记录。';
@@ -326,7 +349,7 @@
         const data = await net.get(path + '/approvals');
         if (!live() || version !== generation) return records;
         const next = data.approvals.map(BC.approvals.normalize).filter(approval => !expired(approval) &&
-          (approval.status === 'pending' || (approval.status === 'approved' && canResume(approval))));
+          (approval.status === 'pending' || approval.raw.agent_root_minutes || (approval.status === 'approved' && canResume(approval))));
         const signature = JSON.stringify([next.map(approval => approval.raw), getSession().state,
           getSession().writable, getSession().control_state, getSession().control_mode]);
         if (signature !== snapshot) {
@@ -453,7 +476,7 @@
       state.className = 'terminal-state state-' + session.state;
       state.textContent = stateLabels[session.state];
       const held = session.control_state === 'mine' && session.control_expires_at > Date.now() / 1000 && session.state !== 'closed';
-      access.textContent = agentSession ? 'Agent · 只读' : (owned() || session.state === 'pending' ? '手动会话' : '手动 · 只读');
+      access.textContent = agentSession ? 'Agent · 旁观中' : (owned() || session.state === 'pending' ? '手动会话' : '手动 · 只读');
       if (held) access.textContent = (session.control_mode === 'manual' ? '手动免审至 ' : '已接管至 ') + new Date(session.control_expires_at * 1000).toLocaleTimeString();
       if (session.control_state === 'other') access.textContent = '其他登录正在操作';
       control.hidden = !['available','mine'].includes(session.control_state) || session.state === 'closed' || (!agentSession && !owned());

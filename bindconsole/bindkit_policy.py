@@ -244,13 +244,16 @@ def _truncate(text, limit=TARGET_TRUNCATE):
     return s
 
 
-_SESSION_APPROVALS = ("sudo_batch", "terminal_open")
+_HUMAN_SESSIONS = ("terminal_open", "agent_root")
+_SESSION_APPROVALS = ("sudo_batch", *_HUMAN_SESSIONS)
 _AI_REVIEW_MESSAGES = {
-    "sudo_batch": "提权批次需要人工核对全部命令。",
+    "agent_root": "Agent 申请限时 root，需由你确认时长。授权期间该会话的后续命令默认以 root 执行。",
+    "critical_operation": "涉及重要目录删除或高风险数据破坏，请人工核对目标和命令。只能批准本次操作。",
     "terminal_open": "打开可交互提权的 SSH 终端需要人工授权。",
     "human_only": "此申请已转入人工审批。",
     "protected_operation": "该命令或 SQL 属于受保护操作，需要人工核对。",
-    "stdin_requires_human": "该命令含标准输入，需要人工核对。",
+    "stdin_requires_human": "无法确认标准输入仅用于传输数据，请人工核对。输入内容不会发送给模型。",
+    "review_context_too_large": "完整操作超出模型审核大小限制，需人工核对全部内容。",
     "transport_requires_human": "数据库使用间接或未绑定的 SSH 连接，需要人工核对目标。",
     "review_disabled": "独立 AI 审批未开启。",
     "alias_out_of_scope": "当前别名不在此工具的 AI 审批范围内。",
@@ -271,7 +274,7 @@ _AI_REVIEW_MESSAGES = {
 def ai_review_feedback(ap):
     """Project only local reason codes and their fixed labels, never provider text."""
     action = ap.get("action")
-    reason = action if action in _SESSION_APPROVALS else ap.get("ai_review_reason")
+    reason = action if action in _HUMAN_SESSIONS else ap.get("ai_review_reason")
     if not reason and ap.get("human_only"):
         reason = "human_only"
     if isinstance(reason, str) and reason in _AI_REVIEW_MESSAGES:
@@ -1342,8 +1345,41 @@ def approval_matches_session(ap, tool, alias, sid):
     if tool == "db":
         return (ap.get("action") in ("write", "ddl") and target.get("operation") in ("exec", "export")
                 and isinstance(target.get("sql"), str) and target["connection"].get("session_id") == sid)
-    return (ap.get("action") in ("sudo", "sudo_batch", "terminal_open") and isinstance(target.get("command"), str)
+    return (ap.get("action") in ("sudo", *_SESSION_APPROVALS) and isinstance(target.get("command"), str)
             and bool(target.get("target_user")) and target.get("session") == sid)
+
+
+def can_grant_agent_root(ap):
+    if (ap.get("tool") != "ssh" or ap.get("requester") != "ai"
+            or ap.get("action") not in ("sudo", "sudo_batch", "agent_root") or not ap.get("session_id")):
+        return False
+    try:
+        target = json.loads(ap["target"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (isinstance(target, dict) and target.get("session") == ap["session_id"]
+            and target.get("target_user") == "root" and target.get("target_uid") == 0
+            and (ap["action"] == "agent_root" or target.get("agent_root_capable") is True))
+
+
+def agent_root_authorized(ap):
+    return bool(ap and ap.get("agent_root_minutes") and ap.get("decided_by") == "web"
+            and ap.get("status") in ("approved", "consumed") and not ap.get("agent_root_ended_at")
+            and not _is_expired(ap))
+
+
+def end_agent_root(rid, sid, alias, actor, reason):
+    with _ApprovalLock("ssh"):
+        ap = get_approval("ssh", rid)
+        if (not ap or not ap.get("agent_root_minutes") or ap.get("agent_root_ended_at")
+                or not approval_matches_session(ap, "ssh", alias, sid)):
+            return False
+        ap["agent_root_ended_at"] = _iso(_now())
+        if ap["status"] == "approved" and not ap.get("execution_lease"):
+            ap.update(status="expired", consumes_left=0)
+        _save_approval("ssh", ap)
+    audit("ssh", actor, alias, "agent_root_end", "allow", request_id=rid, target=sid, note=reason)
+    return True
 
 
 _TERMINAL_REQUEST = ContextVar("bindkit_terminal_request", default=(False, None, None, False))
@@ -1364,6 +1400,10 @@ def manual_session_authorization(tool, alias, sid, *, owner_scope=None, expires_
 def operator_owner():
     manual = _MANUAL_SESSION.get()
     return manual['owner'] if manual else None
+
+
+def resuming_approval():
+    return bool(_TERMINAL_REQUEST.get()[1])
 
 
 @contextmanager
@@ -1502,13 +1542,20 @@ def reject(tool, approval_id, note=None, decided_by="web",
                             expected_fingerprint=expected_fingerprint, expected_policy_revision=expected_policy_revision)
 
 
+def approve_agent_root(approval_id, minutes, session=None):
+    """Only a separate, explicit web decision may grant a timed root login."""
+    if type(minutes) is not int or not 1 <= minutes <= 60:
+        raise ValueError("请明确选择 1 到 60 分钟的 Agent root 授权时长。")
+    return _decide_approval("ssh", approval_id, True, session=session, agent_root_minutes=minutes)
+
+
 def decide_terminal_approval(tool, approval_id, sid, alias, approving):
     """The terminal never grants more than one use. Verify its binding under the decision lock."""
     return _decide_approval(tool, approval_id, approving, session=(alias, sid))
 
 
 def _decide_approval(tool, approval_id, approving, consumes=1, ttl_s=600, note=None, decided_by="web",
-                     expected_fingerprint=None, expected_policy_revision=None, session=None):
+                     expected_fingerprint=None, expected_policy_revision=None, session=None, agent_root_minutes=None):
     if tool not in ("ssh", "db"):
         raise ValueError("tool 必须是 ssh 或 db：%r" % (tool,))
     try:
@@ -1521,7 +1568,15 @@ def _decide_approval(tool, approval_id, approving, consumes=1, ttl_s=600, note=N
         ap = get_approval(tool, approval_id)
         if not ap or ap.get("id") != approval_id or (session and not approval_matches_session(ap, tool, *session)):
             raise ValueError("审批单不存在：%s" % approval_id)
-        if ap.get("human_only") or ap.get("action") in _SESSION_APPROVALS:
+        if agent_root_minutes is not None:
+            if not can_grant_agent_root(ap):
+                raise ValueError("仅可由管理员为当前 Agent 的 SSH root 申请授予限时权限。")
+            ttl = 60 * agent_root_minutes
+            ap.update(agent_root_minutes=agent_root_minutes, human_only=True)
+        elif approving and ap.get("action") == "agent_root":
+            raise ValueError("请明确选择 Agent root 授权时长。")
+        if (ap.get("human_only") or ap.get("action") in _HUMAN_SESSIONS
+                or (ap.get("action") == "sudo_batch" and not ap.get("single_use"))):
             if decided_by == "ai":
                 raise ValueError("此请求需要人工审批")
             consumes = 1
@@ -1550,7 +1605,8 @@ def _decide_approval(tool, approval_id, approving, consumes=1, ttl_s=600, note=N
         _save_approval(tool, ap)
     audit(tool, ap["decided_by"], ap.get("alias"), ap.get("action"), "approve" if approving else "reject",
           request_id=ap.get("id"), target=ap.get("target"),
-          note="consumes=%s ttl=%ss" % (consumes, ttl) if approving else note)
+          note=("Agent 限时 root %s 分钟" % agent_root_minutes if agent_root_minutes else
+                "consumes=%s ttl=%ss" % (consumes, ttl) if approving else note))
     return ap
 
 
@@ -1562,7 +1618,7 @@ def finish_approval(tool, approval_id, lease_id, started):
         if not lease_id or not secrets.compare_digest(str(lease.get("id", "")), str(lease_id)):
             raise ValueError("执行占用无效或已结束")
         ap.pop("execution_lease", None)
-        if started is False and ap.get("status") == "approved" and not _is_expired(ap):
+        if started is False and ap.get("status") == "approved" and not _is_expired(ap) and not ap.get("agent_root_ended_at"):
             ap["consumes_left"] = int(ap.get("consumes_left", 0)) + 1
             decision = "release"
         else:
@@ -1599,7 +1655,8 @@ def _allow_direct(tool, requester, alias, action, target=None, note=None):
     return {"decision": "allow"}
 
 
-def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserve=False, session_id=None, ai_reviewable=False):
+def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserve=False, session_id=None,
+                  ai_reviewable=False, critical=False):
     """审批流公共部分：命中已批准单→消费放行；否则复用/新建 pending 并返回 ask。"""
     now = _now()
     waiting, expected, _, reviewed_by_ai = _TERMINAL_REQUEST.get()
@@ -1626,7 +1683,7 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
                     return _resume_denied(expected, {"denied": "APPROVAL_DENIED", "expired": "APPROVAL_EXPIRED",
                         "consumed": "APPROVAL_CONSUMED"}.get(status, "APPROVAL_CHANGED"))
                 if reviewed_by_ai and (not ai_reviewable or not approved.get("single_use") or approved.get("human_only")
-                                       or action in _SESSION_APPROVALS):
+                                       or action in _HUMAN_SESSIONS):
                     return _resume_denied(expected)
                 if not _approval_usable_once(approved, "ai" if reviewed_by_ai else "web", now):
                     return _resume_denied(expected)
@@ -1655,6 +1712,8 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
                         "consumes_left": ap.get("consumes_left")}
                 if reserve:
                     result["approval_lease"] = ap["execution_lease"]["id"]
+                if agent_root_authorized(ap):
+                    result["agent_root_expires_at"] = ap["expires_at"]
                 return result
             pending = _find_pending_for(tool, fp, now)
             if (not pending and not expected and manual and manual['expires_at'] is not None
@@ -1668,8 +1727,8 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
                 _save_approval(tool, pending)
                 pending = None
             ap = pending
-            human_only = waiting and not ai_reviewable
-            single_use = waiting and ai_reviewable
+            human_only = critical or action in _HUMAN_SESSIONS or (waiting and not ai_reviewable)
+            single_use = (waiting or action == "sudo_batch") and ai_reviewable
             if ap is None:
                 ap = _create_approval(tool, alias, action, target, fp, ttl_s,
                                       requester, session_id=session_id, human_only=human_only, single_use=single_use)
@@ -1685,7 +1744,7 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
                     "检查 %s 的权限（应为 0700）" % _approvals_dir(tool))
     audit(tool, requester, alias, action, "ask", request_id=ap.get("id"), target=display or target)
     url = approval_url(tool, session_id)
-    return {
+    gate = {
         "decision": "ask",
         "code": "APPROVAL_REQUIRED",
         "request_id": ap.get("id"),
@@ -1696,6 +1755,7 @@ def _ask_or_allow(tool, alias, action, target, ttl_s, requester, message, reserv
         "message": message,
         "hint": "打开 %s 完成人工审批后原样重试。request_id: %s" % (url, ap.get("id")),
     }
+    return defer_ai_review(tool, gate, "critical_operation") if critical else gate
 
 
 def approval_url(tool, session_id=None):
@@ -1724,8 +1784,9 @@ def gate_ssh(alias, command, requester="ai", context=None):
     try:
         pol = read_policy("ssh")
         operation = (context or {}).get("operation")
+        critical = (context or {}).get("critical") is True
         session_action = operation in _SESSION_APPROVALS
-        if not pol["exists"] and not session_action and not (context or {}).get("session_id"):
+        if not pol["exists"] and not critical and not session_action and not (context or {}).get("session_id"):
             return _allow_direct("ssh", requester, alias, "exec")
         if pol["corrupt"]:
             audit("ssh", requester, alias, "exec", "error", target=command,
@@ -1744,6 +1805,8 @@ def gate_ssh(alias, command, requester="ai", context=None):
                 "target_uid": context.get("target_uid"), "managed": bool(context.get("managed")),
                 **({"stdin": context["stdin"]} if "stdin" in context else {}),
                 **({"session": context["session_id"]} if context.get("session_id") else {}),
+                **({"critical": True, "root_login": context.get("root_login")} if critical else {}),
+                **({"agent_root_capable": True} if context.get("agent_root_capable") else {}),
                 **({"commands": context["commands"]} if operation == "sudo_batch" else {}),
                 "policy_revision": policy_revision("ssh")}, sort_keys=True,
                 separators=(",", ":"), ensure_ascii=False)
@@ -1759,16 +1822,16 @@ def gate_ssh(alias, command, requester="ai", context=None):
             exempt = context.get("approval_exempt") is True \
                 and isinstance(ordinary, int) and not isinstance(ordinary, bool) and ordinary > 0 \
                 and context.get("target_user") in policy["allowed_users"]
-            if exempt and not session_action:
+            if exempt and not session_action and not critical:
                 return _allow_direct("ssh", requester, alias, "switch_user", target, "允许列表内的普通身份")
             if session_action or context.get("managed") or context.get("target_uid") == 0:
                 sudo, word = True, "target_identity"
-        if not sudo:
+        if not sudo and not critical:
             return _allow_direct("ssh", requester, alias, "exec", command, "非提权命令")
         action = operation if session_action else "sudo"
-        if mode == "allow":
+        if mode == "allow" and action != "agent_root" and not critical:
             return _allow_direct("ssh", requester, alias, action, target, "策略 sudo=allow（检测到提权关键字：%s）" % word)
-        if mode == "deny":
+        if mode == "deny" and sudo:
             audit("ssh", requester, alias, action, "deny", target=target,
                   note="策略 sudo=deny（命中 %s）" % word)
             return _deny("SUDO_DENIED",
@@ -1778,10 +1841,12 @@ def gate_ssh(alias, command, requester="ai", context=None):
         # ask
         return _ask_or_allow(
             "ssh", alias, action, target, policy["approval_ttl_s"], requester,
-            "检测到提权关键字（%s），该操作需要人工审批（服务器 %s）"
-            % (word, alias),
+            (_AI_REVIEW_MESSAGES["critical_operation"] if critical else
+             "请在 SSH 终端为当前 Agent 选择 root 授权时长（服务器 %s）。" % alias if action == "agent_root"
+             else "检测到提权关键字（%s），该操作需要人工审批（服务器 %s）" % (word, alias)),
             reserve=bool(context and (context.get("managed") or context.get("reserve"))),
-            session_id=(context or {}).get("session_id"), ai_reviewable=(context or {}).get("ai_reviewable") is True)
+            session_id=(context or {}).get("session_id"), ai_reviewable=(context or {}).get("ai_reviewable") is True,
+            critical=critical)
     except Exception as e:                     # noqa: BLE001 —— 闸门绝不抛异常
         try:
             audit("ssh", requester, alias, "exec", "error", target=command,

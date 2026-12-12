@@ -30,7 +30,7 @@ FinalShell 先预览：`sshbind import finalshell`；明确执行密码型连接
 `sshbind remove NAME` 可能吊销远端公钥，属于有副作用的管理操作；务必确认目标与备用登录方式。
 不要由 agent 擅自移除连接或使用破坏性选项。不要手工修改 `~/.ssh/config` 的 sshbind 托管块。
 
-Web 中的 sudo=allow/ask/deny 作用于 exec 和网页手动终端。尚未配置策略时，连续会话的提权、批次及手动终端默认需要人工审批，传统单次命令沿用已有行为。
+Web 中的 sudo=allow/ask/deny 作用于 exec 和网页手动终端。尚未配置策略时，连续会话的提权、批次及手动终端默认需要审批。
 它不能撤销 root 账号本身的权限，也不能代替 sudoers。
 
 添加失败的提示区分 `AUTHENTICATION_FAILED`（密码认证）、`REMOTE_KEY_INSTALL_FAILED`（远端公钥写入）和 `KEY_LOGIN_VERIFICATION_FAILED`（密码认证、公钥写入已完成，但免密验证失败），不回显密码或原始诊断文本。
@@ -63,7 +63,27 @@ sshbind exec --json --wait-approval 120 --as-user root --batch demo-server 'id -
 
 在网页终端核对目标账号和批次中的每一条命令后可批准一次。上例让发起批次的 agent 最多等待 120 秒，获批后在原调用中继续。已经返回待审批结果的调用需在获批后原样重试。手动 SSH 会话的「批准并连接」会直接打开当前终端，授权持续到该会话关闭。
 
-别名的 sudo 策略决定允许、拒绝或申请人工批准。批准绑定当前批次、身份、连接与策略。批次接受命令参数，遇到非零退出码即停止。若需要根据输出临时决定下一条 root 命令，可在网页手动终端输入 `sudo -i`，以 `exit` 退出 root shell。手动终端的密码提示由操作者应答，隐藏输入不会进入记录。
+别名的 sudo 策略决定允许、拒绝或申请审批。批准绑定当前批次、身份、连接与策略。批次接受命令参数，遇到非零退出码即停止。
+
+### SSH 自动审批
+
+在「AI 审批」页选择「自动审批」并勾选服务器。日常 sudo、日志查询、服务维护、部署命令和整批操作可由独立 AI 审核。批次按顺序审核全部步骤，禁止拆成部分批准。无需额外参数，获批后原调用继续执行。终端显示「AI 自动批准」与申请编号，JSON 结果包含 `"approved_by": "ai"` 及 `approval_id`。
+
+简单的 `cat` 重定向或 `tee` 文件传输可送审命令、字节数和 SHA-256。标准输入内容不会发送或写进审核队列。通过标准输入执行脚本需要人工核对。仅建议模式、未选中服务器、模型异常、超时或要求人工时，终端显示具体原因。
+
+识别到删除重要目录、格式化磁盘或销毁存储卷等操作时，Agent 只能申请一次人工确认。`sudo=allow` 和限时 root 也保留这项确认。`sudo=deny` 仍直接拒绝提权。递归删除默认视为高风险，明确指定的 `/tmp` 和 `/var/tmp` 下临时子目录可交 AI 审核。NAS 的 `/tmp/zfsv*` 等挂载路径按持久数据保护。包含变量、通配符或父目录跳转的递归删除也会交给人工。
+
+### Agent 限时 root
+
+1. Agent 用 `sshbind exec --json --wait-approval 120 demo-server 'sudo -i'` 发起申请，单独提交这条命令。把 CLI 打印的终端链接和申请 ID 交给管理员。
+2. 管理员在「SSH 终端」或「审批中心」核对别名、登录账号和会话，点「授权 Agent 限时 root…」。默认 5 分钟，可选 1 至 60 分钟。批准即开始计时。已有的 Agent root 命令和批次也能选择限时授权，原来的「批准一次」仍只授权该项操作。
+3. 等待中的 CLI 会继续。若原调用已经返回退出码 6，获批后在原会话原样重试一次。连接成功时 JSON 包含 `target_user` 为 `root`、`persistent_shell` 为 `true` 及 `agent_root_expires_at`。未通过远端认证时不会进入 root。
+4. 用 `sshbind exec --json demo-server 'id -u'` 检查身份。授权期内同一聊天、同一别名中的普通命令和显式 root 命令共用 root 登录 shell，保留工作目录和环境，常规操作无需再审批。识别到极高风险操作时仍需单独确认。再次提交 `sudo -i` 不续期。显式切换到其他账号仍按原策略处理。
+5. 完成后用 `sshbind exec --json demo-server 'exit'` 退出 root。管理员也可在 SSH 终端点「撤销 Agent root」。到期或撤销会断开 root 连接，后续命令回到原登录身份及原策略。执行中的命令若中断，先核对远端状态，避免重复执行。
+
+此功能需要支持 Bash、base64 和受管 sudo 的远端环境。Agent 仍按完整命令提交输入。若远端强制 TTY 或需要多因素认证，请使用网页手动终端。旧版已经打开的会话会保留；待操作结束并确认可以丢弃原 shell 状态后，用 `sshbind session close demo-server` 结束旧会话，再重新申请。
+
+### 网页接管与手动操作
 
 普通登录执行 `pwd`、`id`、`uptime` 等命令无需提权审批。在已验证的普通 Linux 受限 shell 中，简单的 HTTP(S) GET 或 HEAD 可以直接执行，例如 `curl -I https://example.org/sudo/status`。实际登录 UID 为 0、显式身份切换及命令中真正的提权操作按该别名的提权策略处理。
 

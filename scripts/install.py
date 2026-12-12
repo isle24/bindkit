@@ -20,7 +20,7 @@ CONSOLE_MODULES = (
     'bindkit_orchestration.py', 'bindkit_xshell_crypto.py', 'bindkit_pending.py',
     'bindkit_password.py', 'bindkit_askpass.py', 'bindkit_sessions.py',
     'bindkit_ssh_terminal.py', 'bindkit_db_terminal.py',
-    'bindkit_git.py', 'bindkit_git_repo.py', 'bindkit_git_read.py',
+    'bindkit_git.py', 'bindkit_git_repo.py', 'bindkit_git_read.py', 'bindkit_git_ssh.py',
 )
 
 

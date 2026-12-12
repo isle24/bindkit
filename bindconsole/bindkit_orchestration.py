@@ -54,12 +54,15 @@ def connection_context(record, tool='ssh'):
     return result
 
 
+_SECURITY_OPERATION = re.compile(
+    r'(?i)(?:\.bindconsole|\.ssh/(?:sshbind|authorized_keys)|\.dbbind|'
+    r'\b(?:sudoers|authorized_keys|shadow|passwd|chpasswd|visudo|usermod|useradd|userdel|groupmod|gpasswd)\b|'
+    r'\b(?:sshbind|dbbind)\s+(?:add|adopt|remove|import|config)|'
+    r'\b(?:policy\.json|approvals?|credentials?|passwords?)\b)')
+
+
 def protected_operation(command):
-    # Security configuration and account/credential administration always need a human.
-    pattern = (r'(?i)(?:\.bindconsole|\.ssh/(?:sshbind|authorized_keys)|\.dbbind|'
-               r'\b(?:sudoers|authorized_keys|shadow|passwd|chpasswd|visudo|usermod|useradd|userdel|groupmod|gpasswd)\b|'
-               r'\b(?:sshbind|dbbind)\s+(?:add|adopt|remove|import|config)|'
-               r'\b(?:policy\.json|approvals?|credentials?|passwords?)\b)')
+    # SQL and the literal HTTP exception retain their original conservative checks.
     command = command or ''
     if re.search(r'[\\`$*?\[\]{}]', command): return True
     try:
@@ -69,7 +72,51 @@ def protected_operation(command):
     if any(re.fullmatch(r'(?:ba|da|z|k|fi)?sh|python[0-9.]*|perl|ruby|node|env|eval|source|exec|command|xargs|find', os.path.basename(word)) for word in words):
         return True
     normalized = ' '.join(words)
-    return bool(re.search(pattern, command) or re.search(pattern, normalized))
+    return bool(_SECURITY_OPERATION.search(command) or _SECURITY_OPERATION.search(normalized))
+
+
+def _destructive_target(text):
+    if re.search(r'(?<![\w.-])(?:mkfs(?:\.\w+)?|wipefs|blkdiscard|shred)\b'
+                 r'|\b(?:rmtree|remove_all|RemoveAll)\s*\(|(?:>|\btee)\s*/dev/(?:sd|vd|nvme|mapper/|disk)'
+                 r'|\bdd\b[^;&|]*\bof=/dev/(?!null\b)|\bfind\b[^;&|]*\s-delete\b'
+                 r'|\b(?:zpool|zfs)\s+destroy\b|\bdocker\s+(?:volume\s+(?:rm|prune)|system\s+prune\b[^;&|]*--volumes)', text):
+        return True
+    for match in re.finditer(r'(?<![\w.-])(rm|rmdir|unlink)\s+([^;&|)]*)', text):
+        args = match[2].split()
+        recursive = match[1] == 'rmdir' or any(
+            a in ('--recursive', '--dir') or re.fullmatch(r'-[a-zA-Z]*[rRd][a-zA-Z]*', a) for a in args)
+        paths = [a for a in args if not a.startswith('-')]
+        # Only literal children of temporary storage qualify for automatic recursive cleanup.
+        # NAS data volumes under /tmp/zfsv* are persistent.
+        if recursive and (not paths or any(
+                not re.fullmatch(r'/(?:var/)?tmp/(?!zfsv|mnt(?:/|$))[\w.-]+(?:/[\w.-]+)*/?', p)
+                or any(part in ('.', '..') for part in p.split('/')) for p in paths)):
+            return True
+        if any(re.match(r'^/(?:$|[*?]|(?:boot|etc|root|home|usr|bin|lib\d*|sbin|var|data|srv|www|mnt|opt|tmp/zfsv\w*)(?:$|/.*[*?]))',
+                        os.path.normpath(p)) for p in paths):
+            return True
+    return False
+
+
+def ssh_review_reason(command, stdin_data=None):
+    """Keep destructive targets local. Shell syntax alone is not a risk decision."""
+    try:
+        text = ' '.join(shlex.split(command))
+    except ValueError:
+        return 'protected_operation'
+    if _destructive_target(text):
+        return 'critical_operation'
+    if (_SECURITY_OPERATION.search(command) or _SECURITY_OPERATION.search(text)
+            or re.search(r'(?:/etc/[^/ ]*|\.ssh/[^ ]*)[*?{}\[\]]|(?:^|[;&|])\s*[$]|(?:^|\s)(?:eval|source)\s', text)):
+        return 'protected_operation'
+    if stdin_data and not re.fullmatch(
+            r'(?:umask [0-7]+\s*&&\s*)?(?:/(?:usr/)?bin/)?(?:cat(?:\s*>>?\s*[\w./-]+)?|tee\s+(?:-a\s+)?[\w./-]+)'
+            r'(?:\s*&&\s*(?:sha256sum|stat|wc|ls) [\w./ -]+)?', text):
+        # Script input is checked locally only. Never put its contents into the review queue.
+        if _destructive_target(stdin_data.decode('utf-8', 'replace')):
+            return 'critical_operation'
+        return 'stdin_requires_human'
+    return None
 
 
 def review_gate(tool, gate, context, policy_module, recheck, reviewer=None):
@@ -103,7 +150,10 @@ def review_gate(tool, gate, context, policy_module, recheck, reviewer=None):
             decider = current.get('decided_by')
             if decider == 'web' or (decider == 'ai' and result.get('decision') == 'approve'
                                     and result.get('request_id') == request_id):
-                return policy_module.recheck_reviewed_approval(request_id, recheck, decided_by_ai=decider == 'ai')
+                admitted = policy_module.recheck_reviewed_approval(request_id, recheck, decided_by_ai=decider == 'ai')
+                if tool == 'ssh' and decider == 'ai' and admitted.get('consumed_approval') == request_id:
+                    admitted['approved_by'] = 'ai'
+                return admitted
             return {'decision': 'deny', 'code': 'APPROVAL_CHANGED', 'request_id': request_id, 'exit_code': 1,
                     'message': '无法核对本次独立审核的决定，原操作未执行，请检查审批记录。'}
         reason = result.get('reason') if result.get('decision') == 'human' else 'review_unavailable'

@@ -430,13 +430,15 @@ def _terminal_approvals(app, login, registry, row, method, path, body):
     connecting = path == ['open']
     deciding = len(path) == 3 and path[0] == 'approvals' and path[2] in ('approve', 'reject')
     continuing = len(path) == 3 and path[0] == 'approvals' and path[2] == 'resume'
-    if not (listing or connecting or deciding or continuing):
+    revoking = len(path) == 3 and path[0] == 'approvals' and path[2] == 'revoke' and app.tool == 'ssh'
+    if not (listing or connecting or deciding or continuing or revoking):
         raise SessionError('NOT_FOUND', '终端审批接口不存在。', 404)
     if method != ('GET' if listing else 'POST'):
         raise SessionError('METHOD_NOT_ALLOWED', '请求方式不支持。', 405)
     if listing:
         records = [ap for ap in app.approvals.list('all')
-                   if ap.get('status') in ('pending', 'approved') and approval_matches_session(ap, app.tool, row['alias'], sid)]
+                   if (ap.get('status') in ('pending', 'approved') or ap.get('agent_root_minutes'))
+                   and approval_matches_session(ap, app.tool, row['alias'], sid)]
     else:
         if connecting:
             if set(body) != {'request_id'} or not isinstance(body['request_id'], str):
@@ -444,13 +446,18 @@ def _terminal_approvals(app, login, registry, row, method, path, body):
             rid = body['request_id']
         else:
             rid = path[1]
-            if (path[2] == 'approve' and (set(body) != {'resume'} or type(body['resume']) is not bool)
+            if (path[2] == 'approve' and (set(body) - {'resume', 'agent_root_minutes'} or type(body.get('resume')) is not bool
+                                         or ('agent_root_minutes' in body and (body['resume'] or row['mode'] != 'agent')))
                     or path[2] != 'approve' and body):
                 raise SessionError('INVALID_REQUEST', '请指定一次审批决定。')
         ap = app.approvals.get(rid)
         if not ap or ap.get('id') != rid or not approval_matches_session(ap, app.tool, row['alias'], sid):
             raise SessionError('APPROVAL_NOT_FOUND', '本终端没有这条审批请求。', 404)
         records = [ap]
+        if revoking:
+            if not app.policy_module.end_agent_root(rid, sid, row['alias'], 'web', '管理员已撤销 Agent root'):
+                raise SessionError('APPROVAL_UNAVAILABLE', '该授权已结束。', 409)
+            return {'revoked': True}
 
     owner = _digest(login.nonce)
     owned = row['state'] != 'closed' and (row['owner'] == owner if row['mode'] == 'web' else row['controller'] == owner)
@@ -486,7 +493,8 @@ def _terminal_approvals(app, login, registry, row, method, path, body):
         shown = []
         for ap in records:
             can_resume = bool(resume_action(ap))
-            if ap['status'] == 'pending' or (can_resume and human_approval_usable_once(ap)):
+            if (ap['status'] == 'pending' or (can_resume and human_approval_usable_once(ap))
+                    or (ap.get('agent_root_minutes') and row['state'] != 'closed' and app.policy_module.agent_root_authorized(ap))):
                 shown.append(dict(app.approvals.public(ap, app.policy_module), can_resume=can_resume))
         return {'approvals': shown}
 
@@ -498,7 +506,7 @@ def _terminal_approvals(app, login, registry, row, method, path, body):
             raise SessionError('TERMINAL_NOT_OPEN', '此申请不能连接当前登录的终端。', 409)
     else:
         approve = path[2] == 'approve'
-        ap = app.approvals.decide(rid, approve, {}, session=row)
+        ap = app.approvals.decide(rid, approve, body, session=row)
         if not (approve and body['resume'] and action):
             return {'approval': app.approvals.public(ap, app.policy_module), 'resumed': False}
     try:

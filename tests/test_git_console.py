@@ -51,11 +51,11 @@ class GitConsoleTests(unittest.TestCase):
         self.client.csrf = self.client.post('/api/login', {'password': 'Synthetic-only-123'}).data['csrf_token']
 
     def test_authentication_csrf_and_platform(self):
-        for action in ('repos', 'preview', 'bind', 'test', 'unbind'):
+        for action in ('repos', 'accounts', 'preview', 'bind', 'test', 'unbind'):
             self.assertEqual(self.client.post(self.base + action, {}).status, 401)
         self.assertEqual(self.client.get(self.base + 'repos').status, 401)
         self.login()
-        for action in ('repos', 'preview', 'bind', 'test', 'unbind'):
+        for action in ('repos', 'accounts', 'preview', 'bind', 'test', 'unbind'):
             self.assertEqual(self.client.post(self.base + action, {}, csrf=None).status, 403)
         with patch.object(bindkit_git, 'is_macos', return_value=False):
             result = self.client.get(self.base + 'repos')
@@ -64,6 +64,21 @@ class GitConsoleTests(unittest.TestCase):
             self.assertNotEqual(self.client.post(self.base + 'repos', {'path': str(self.repo)}).status, 200)
             self.assertNotEqual(self.client.post(self.base + 'unbind', {'repo_id': 'x', 'binding_id': 'y'}).status, 200)
         self.assertFalse((self.home / '.bindconsole/git-remotes.json').exists())
+
+    def test_save_account_is_local_only_and_password_not_logged(self):
+        self.login()
+        data = dict(site='https://git.example', username='alice', password='synthetic-marker', confirm_http=False)
+        with patch.object(bindkit_git, 'store_web') as store:
+            with patch.object(self.server.RequestHandlerClass, '_source', return_value='192.0.2.3'):
+                self.assertEqual(self.client.post(self.base + 'accounts', data).status, 403)
+                store.assert_not_called()
+            result = self.client.post(self.base + 'accounts', data)
+            self.assertEqual(result.status, 200, result.text)
+            self.assertEqual(store.call_count, 1)
+        state = (self.home / '.bindconsole/git-remotes.json').read_text()
+        audit = (self.home / '.bindconsole/audit.log').read_text()
+        self.assertIn('git.accounts', audit)
+        self.assertNotIn(data['password'], result.text + state + audit + self.stderr.getvalue())
 
     def test_web_flow_redaction_and_audit(self):
         self.login()

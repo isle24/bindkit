@@ -37,6 +37,9 @@
   var ACTION_LABELS = {
     sudo: 'sudo',
     sudo_batch: '批量提权',
+    agent_root: 'Agent 限时 root',
+    agent_root_exec: 'Agent root 命令',
+    agent_root_end: '结束 Agent root',
     terminal_open: '手动 SSH 终端',
     write: '写入',
     ddl: 'DDL'
@@ -1484,7 +1487,7 @@
     return UI.badge(item[0], item[1]);
   }
 
-  function sessionApproval(action) { return action === 'sudo_batch' || action === 'terminal_open'; }
+  function sessionApproval(action) { return ['sudo_batch', 'terminal_open', 'agent_root'].includes(action); }
 
   function canApprove(approval, inTerminal) { return !!approval.scope || (!inTerminal && !sessionApproval(approval.action)); }
 
@@ -1501,6 +1504,7 @@
         !target.connection.host || typeof target.target_user !== 'string' || !target.target_user) return null;
     if ((approval.action === 'terminal_open' || target.session !== undefined) && (typeof target.session !== 'string' || !target.session)) return null;
     if (approval.action === 'sudo' && (typeof target.command !== 'string' || !target.command.trim())) return null;
+    if (approval.action === 'agent_root' && (!target.session || target.target_user !== 'root' || target.target_uid !== 0)) return null;
     if (batch && (!Array.isArray(target.commands) || !target.commands.length ||
         !target.commands.every(function (command) { return typeof command === 'string' && command.trim(); }))) return null;
     return target;
@@ -1514,12 +1518,16 @@
     if (!target) return UI.el('p', { 'class': 'approval-note', text: '授权范围不完整。请拒绝这条记录，让发起人重新提交。' });
     var batch = approval.action === 'sudo_batch';
     var shell = approval.action === 'terminal_open';
+    var login = approval.action === 'agent_root';
     var sql = approval.tool === 'db';
     var connection = target.connection || {};
     var details = UI.el('div', { 'class': 'approval-scope' });
     if (shell) {
       details.appendChild(UI.el('p', { text: '批准后，发起人可在 ' + approval.alias +
         ' 的手动终端直接输入命令，包括 sudo -i。提权取决于远端 sudo 配置，此授权持续到该会话关闭。' }));
+    }
+    if (login) {
+      details.appendChild(UI.el('p', { text: 'Agent 申请 sudo -i。批准后，此会话的后续命令默认以 root 执行。删除重要目录等极高风险操作仍需单独确认。' }));
     }
     var facts = UI.el('dl', { 'class': 'approval-bindings' });
     var fields = [];
@@ -1551,7 +1559,7 @@
       var steps = UI.el('ol', { 'class': 'approval-commands' });
       target.commands.forEach(function (command) { steps.appendChild(UI.el('li', {}, [UI.el('pre', { text: command })])); });
       details.appendChild(steps);
-    } else if (!shell) {
+    } else if (!shell && !login) {
       details.appendChild(UI.el('pre', { 'class': 'approval-target', text: sql ? target.sql : target.command }));
       details.appendChild(UI.el('details', { 'class': 'approval-binding-detail' }, [
         UI.el('summary', { text: '查看完整绑定信息' }), UI.el('pre', { 'class': 'approval-target', text: approval.target })
@@ -1582,7 +1590,7 @@
     }
     card.appendChild(top);
     card.appendChild(approvalTarget(approval));
-    if (approval.status === 'pending' && approval.raw.ai_review_message) {
+    if (approval.status === 'pending' && approval.action !== 'agent_root' && approval.raw.ai_review_message) {
       card.appendChild(UI.el('p', { 'class': 'approval-note', text: 'AI 审批 · ' + approval.raw.ai_review_message }));
     }
 
@@ -1597,12 +1605,42 @@
     meta.appendChild(UI.el('span', { text: '创建 ' + UI.fmtDateTime(approval.createdAt) }));
     meta.appendChild(UI.el('span', { text: '过期 ' + UI.fmtDateTime(approval.expiresAt) }));
     if (approval.requester) meta.appendChild(UI.el('span', { text: '发起者 ' + approval.requester }));
-    if (approval.consumesLeft !== undefined && approval.consumesLeft !== null) {
+    if (approval.decidedBy === 'ai') meta.appendChild(UI.el('span', { text: approval.status === 'denied' ? 'AI 拒绝' : 'AI 自动批准' }));
+    if (approval.raw.agent_root_minutes) {
+      meta.appendChild(UI.el('span', { text: 'Agent root · ' + approval.raw.agent_root_minutes + ' 分钟' +
+        (approval.raw.agent_root_ended_at ? ' · 已结束' : '') }));
+    } else if (approval.action !== 'agent_root' && approval.consumesLeft !== undefined && approval.consumesLeft !== null) {
       meta.appendChild(UI.el('span', { text: '可用次数 ' + approval.consumesLeft }));
     }
     card.appendChild(meta);
     if (approval.note) card.appendChild(UI.el('div', { 'class': 'approval-note', text: '备注：' + approval.note }));
     return card;
+  }
+
+  function agentRootButton(approval, submit) {
+    return UI.button({ label: '授权 Agent 限时 root…', testid: 'agent-root-' + approval.id, small: true,
+      variant: approval.action === 'agent_root' ? 'primary' : undefined,
+      onClick: function () {
+        var minutes = UI.textInput({type: 'number', min: 1, max: 60, step: 1, value: '5', testid: 'agent-root-minutes'});
+        var form = UI.openFormModal({
+          title: '授权 Agent 使用 root', subtitle: approval.alias + ' · ' + approval.id,
+          submitLabel: '确认授权 Agent', danger: true, narrow: true,
+          body: [
+            UI.el('p', {text: '从批准时开始计时。当前 Agent 的常规命令将直接以 root 执行，删除重要目录等极高风险操作需要单独确认。你可以在 SSH 终端提前撤销。'}),
+            UI.field('授权时长（分钟，1–60）', minutes)
+          ],
+          validate: function () {
+            var value = Number(minutes.value);
+            if (!Number.isInteger(value) || value < 1 || value > 60) return '请填写 1 至 60 的整数分钟。';
+          },
+          onSubmit: function (api) {
+            api.close();
+            return submit(Number(minutes.value));
+          }
+        });
+        app().registerCleanup(form.close);
+      }
+    });
   }
 
   function approvalsPage(view, ctx) {
@@ -1693,31 +1731,34 @@
       if (approval.status !== 'pending') return null;
       var row = UI.el('div', { 'class': 'approval-actions' });
 
-      function makeBtn(label, testid, opts) {
-        var btn = UI.button({ label: label, variant: 'primary', small: true, testid: testid });
-        btn.addEventListener('click', function () {
-          if (btn.disabled) return;
-          var buttons = card.querySelectorAll('button');
-          for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
-          net.post('/api/approvals/' + enc(approval.id) + '/approve', opts).then(function () {
-            UI.successToast('已批准：' + approval.alias + ' / ' + approval.action);
-            return Promise.all([load(false), app().refreshStatus()]);
-          }).catch(function (err) {
-            UI.errorToast(err);
-          }).then(function () {
-            if (card.isConnected) {
-              for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
-            }
-          });
+      function approve(opts) {
+        var buttons = card.querySelectorAll('button');
+        for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
+        return net.post('/api/approvals/' + enc(approval.id) + '/approve', opts).then(function () {
+          UI.successToast(opts.agent_root_minutes ? '已授权 ' + approval.alias + ' 的 Agent 使用 root ' + opts.agent_root_minutes + ' 分钟'
+            : '已批准：' + approval.alias + ' / ' + approval.action);
+          return Promise.all([load(false), app().refreshStatus()]);
+        }).catch(function (err) {
+          UI.errorToast(err);
+        }).then(function () {
+          if (card.isConnected) {
+            for (var j = 0; j < buttons.length; j++) buttons[j].disabled = false;
+          }
         });
-        return btn;
       }
 
-      if (canApprove(approval)) {
+      function makeBtn(label, testid, opts) {
+        return UI.button({ label: label, variant: 'primary', small: true, testid: testid, onClick: function () { return approve(opts); } });
+      }
+
+      if (canApprove(approval) && approval.action !== 'agent_root') {
         row.appendChild(makeBtn('批准（一次性）', 'approve-once-' + approval.id, { consumes: 1 }));
       }
+      if (approval.scope && approval.raw.can_grant_agent_root) {
+        row.appendChild(agentRootButton(approval, function (minutes) { return approve({agent_root_minutes: minutes}); }));
+      }
       if (!sessionApproval(approval.action) && approval.raw.human_only !== true && approval.raw.single_use !== true) {
-        row.appendChild(makeBtn('批准 5 分钟', 'approve-ttl-' + approval.id, { ttl_s: 300 }));
+        row.appendChild(makeBtn('原操作 5 分钟内有效', 'approve-ttl-' + approval.id, { ttl_s: 300 }));
         row.appendChild(makeBtn('批准 10 次', 'approve-consumes-' + approval.id, { consumes: 10 }));
       }
       row.appendChild(UI.el('span', { 'class': 'spacer' }));
@@ -2273,7 +2314,7 @@
             if (serviceStatus && serviceStatus.running) throw { message: '配置已关闭，但后台服务仍在运行，请重试停止服务' };
           });
         }
-      }).then(function () { if (current()) message.textContent = desired.mode === 'off' ? '已保存关闭模式，后台服务已停止。' : '配置已保存。需要持续处理时，请启动后台服务。'; });
+      }).then(function () { if (current()) message.textContent = desired.mode === 'off' ? '已保存关闭模式，后台服务已停止。' : '配置已保存。收到符合范围的请求时，审核服务会自动启动。'; });
     }
     var keyStatus;
     function draw(data) {
@@ -2362,7 +2403,10 @@
         UI.el('h2', { 'class': 'section-title', text: '审批范围' }), UI.field('审批模式', mode),
         UI.field('当前工具：' + (state().tool === 'ssh' ? 'SSH 服务器' : '数据库'), scope.el), scopeHelp, refreshAliases,
         UI.field('AI 决策有效期（秒）', ttl, { help: '范围 60–300 秒，决定仅使用一次。' }),
-        UI.el('p', { 'class': 'field-help', text: '模型异常、超时或无法确定时回退人工审批；AI 决定仅使用一次。另一个工具的审批范围会保留。' }),
+        UI.el('p', { 'class': 'field-help', text: state().tool === 'ssh'
+          ? '自动模式会审核所选服务器的日常 sudo 命令和整批操作。批次只批准一次。删除重要目录、管理凭据和申请限时 root 等操作仍需人工确认。'
+          : 'AI 决定仅使用一次。另一个工具的审批范围会保留。' }),
+        UI.el('p', { 'class': 'field-help', text: '模型异常、超时或要求人工核对时，原请求会留在审批中心。' }),
         UI.el('div', { 'class': 'settings-actions' }, [saveConfig, disable])
       ]);
       root.appendChild(error.el); root.appendChild(message);
@@ -2380,7 +2424,7 @@
     load();
   }
 
-  BC.approvals = { normalize: normalizeApproval, card: approvalCard, canApprove: canApprove };
+  BC.approvals = { normalize: normalizeApproval, card: approvalCard, canApprove: canApprove, agentRootButton: agentRootButton };
   BC.pages = {
     setup: setupPage,
     login: loginPage,

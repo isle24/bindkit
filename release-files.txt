@@ -13,6 +13,7 @@ bindconsole/bindkit_console.py
 bindconsole/bindkit_git.py
 bindconsole/bindkit_git_repo.py
 bindconsole/bindkit_git_read.py
+bindconsole/bindkit_git_ssh.py
 bindconsole/bindkit_policy.py
 bindconsole/bindkit_admin.py
 bindconsole/bindkit_ai.py

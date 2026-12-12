@@ -266,6 +266,7 @@ const bindings = {version:2,managed:true,target_user:'root',target_uid:0,session
 const items = [
   {id:'batch', action:'sudo_batch', target:JSON.stringify({...bindings,commands})},
   {id:'shell', action:'terminal_open', target:JSON.stringify({...bindings,target_user:'operator',target_uid:null})},
+  {id:'login', action:'agent_root', requester:'ai', can_grant_agent_root:true, target:JSON.stringify({...bindings,command:'sudo -i'})},
   {id:'broken', action:'sudo_batch', target:'invalid target'},
   {id:'detached', action:'sudo_batch', target:JSON.stringify({...bindings,session:undefined,commands:['pwd']})},
   {id:'ordinary', action:'sudo', requester:'ai', target:'original command'},
@@ -275,6 +276,10 @@ const items = [
   handler = () => ({approvals:items});
   BC.pages.approvals(make('view'),{epoch:1}); await flush();
   assert.deepEqual(nodes.filter(n=>n.tag==='pre').map(n=>n.textContent),[...commands,'pwd','original command','waiting command']);
+  assert(find('agent-root-login') && !find('approve-once-login') && !find('approve-ttl-login'));
+  assert(!find('agent-root-shell') && !find('agent-root-ordinary'));
+  BC.approvals.card(BC.approvals.normalize({...items[0],status:'consumed',decided_by:'ai'}));
+  assert(nodes.some(n=>n.textContent.includes('AI 自动批准')));
   assert(!find('approve-once-broken') && find('reject-broken'));
   assert(find('approve-once-ordinary') && find('approve-ttl-ordinary') && find('approve-consumes-ordinary'));
   assert(find('reject-waiting'));
@@ -477,6 +482,41 @@ async function mount(mode, writable) {
     [path+'/approvals/'+item.id+'/approve',{resume:false}], [path+'/approvals/broken/reject',{}]]);
   session.state='closed'; items=[batch]; await refresh(); await flush();
   assert(!button('批准一次') && !button('拒绝') && tty.options.disableStdin);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_agent_root_grant_and_revoke_do_not_take_over_input(self):
+        script = TERMINAL_APPROVAL_HARNESS + r'''
+(async () => {
+  Object.assign(session,{mode:'agent',state:'open',control_state:'available'});
+  const target={...JSON.parse(item.target),command:'sudo -i',target_user:'root',target_uid:0,managed:true};
+  const root={...item,action:'agent_root',requester:'ai',can_resume:false,can_grant_agent_root:true,target:JSON.stringify(target)};
+  items=[root];
+  await mount();
+  assert(!button('批准一次') && !button('限时接管并批准一次…') && button('拒绝'));
+  assert(hasText('sudo -i'));
+  await click(button('授权 Agent 限时 root…'));
+  assert.equal(find('agent-root-minutes').value,'5');
+  const grant=modals.at(-1);
+  find('agent-root-minutes').value='61'; assert(grant.validate());
+  find('agent-root-minutes').value='3'; assert(!grant.validate());
+  post=(url,body)=>{
+    assert.deepEqual(body,{resume:false,agent_root_minutes:3});
+    const approved={...root,status:'approved',agent_root_minutes:3};
+    items=[{...approved,status:'consumed'}];
+    return {approval:approved,resumed:false};
+  };
+  await grant.onSubmit({close(){}}); await flush();
+  assert(hasText('Agent root') && button('撤销 Agent root') && !button('交还给 Agent'));
+  post=()=>{items=[];return {revoked:true};};
+  await click(button('撤销 Agent root'));
+  assert(!button('撤销 Agent root'));
+  items=[{...root,id:'once',action:'sudo',target:JSON.stringify({...target,command:'id'})}];
+  await refresh(); await flush();
+  assert(button('批准一次') && button('授权 Agent 限时 root…'));
+  assert.deepEqual(mutations().map(r=>r.url),[path+'/approvals/'+item.id+'/approve',path+'/approvals/'+item.id+'/revoke']);
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
         result = subprocess.run(['node', '-e', script], cwd=ROOT, capture_output=True, text=True, timeout=15)
@@ -742,6 +782,7 @@ global.fetch = async (url, options) => {
   };
   assert.strictEqual(typeof BC.pages.ai,'function');
   BC.pages.ai(make('view'),{epoch:2});await flush();
+  assert(nodes.some(n=>n.textContent.includes('重要目录') && n.textContent.includes('批次')));
   const aiHandler=handler;
   handler=(m,url,b)=>url==='/api/ai/models'?{models:[],error:'fixture provider unavailable'}:aiHandler(m,url,b);
   await click(find('ai-models'));

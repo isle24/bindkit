@@ -242,18 +242,20 @@ class GitRepoTests(unittest.TestCase):
         self.assertNotIn(marker, json.dumps(remotes))
         self.assertTrue(all(not t['supported'] and t['opaque'] for row in remotes for t in row['targets']))
 
-    def test_ssh_transports_have_specific_message(self):
+    def test_ssh_transports_and_http_can_be_bound_but_secrets_stay_hidden(self):
         for i, url in enumerate(['git@code.example:group/repo.git', 'ssh://git@code.example:2222/group/repo',
                                  'ssh+git://code.example/group/repo']):
             self.config('remote.r%d.url' % i, url)
         for row in self.api.inspect_repo(self.repo)['remotes']:
             for t in row['targets']:
                 self.assertEqual(t['protocol'], 'ssh')
-                self.assertEqual(t['reason'], '走 SSH key，暂不支持绑定')
-                self.assertFalse(t['supported'])
+                self.assertEqual(t['reason'], '')
+                self.assertTrue(t['supported'])
                 self.assertFalse(t['opaque'])
+        self.config('remote.plain.url', 'http://dev@code.example/team/git.git')
+        self.assertTrue(all(t['supported'] and t['protocol'] == 'http' for t in self.targets('plain')))
         self.config('remote.mask.url', 'git@code.example:team/repo?ghp_SyntheticOnly')
-        self.assertTrue(all(t['protocol'] == 'ssh' and t['reason'] == '走 SSH key，暂不支持绑定'
+        self.assertTrue(all(t['protocol'] == 'ssh' and t['opaque'] and not t['supported']
                             and 'Synthetic' not in t['url'] for t in self.targets('mask')))
 
     def test_ipv6_can_be_listed_but_cannot_be_used_with_osxkeychain(self):

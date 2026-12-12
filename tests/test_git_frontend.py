@@ -135,6 +135,35 @@ for(const value of [binding.login_command,binding.verify_command,'GitHub','PAT',
 assert.equal(posts('test').length,0);
 ''')
 
+    def test_save_site_and_reuse_ssh_without_password_in_preview(self):
+        self.run_js(r'''
+await mount();await click(find('git-account-add'));
+find('git-site').value='http://code.example';
+find('git-account-user').value='dev';
+const secret=find('git-account-secret');
+secret.value='fixture-only';
+await assert.rejects(form().submit(),e=>e.message.includes('HTTP'));
+assert.equal(posts('accounts').length,0);
+find('git-http-confirm').checked=true;
+post=()=>({accounts:[{site:'http://code.example',username:'dev'}]});
+await form().submit();
+assert.equal(posts('accounts')[0].body.password,'fixture-only');
+assert.equal(secret.value,'');assert(!textOf(view).includes('fixture-only'));
+const ssh='ssh://dev@code.example:29418/team/r.git';
+detail.remotes=[{name:'origin',targets:[target('fetch',ssh,{username:'dev',site:'ssh://code.example:29418',protocol:'ssh'})]}];
+await mount();await click(find('git-configure'));
+assert.equal(find('git-username').value,'dev');assert.equal(find('git-auth').value,'ssh_key');
+await change(find('git-auth'),'ssh_password');
+post=()=>({...preview,username:'dev',auth:'ssh_password',site:'ssh://code.example:29418'});
+await form().submit();
+assert.equal(posts('preview')[0].body.auth,'ssh_password');
+assert(!('password' in posts('preview')[0].body));
+const s=find('git-bind-secret');s.value='synthetic-only';
+post=()=>detail;await form().submit();
+assert.equal(posts('bind')[0].body.password,'synthetic-only');
+assert.equal(s.value,'');assert(!textOf(view).includes('synthetic-only'));
+''')
+
     def test_read_only_test_and_explicit_unbind_keep_orphan_and_helper_failures_visible(self):
         self.run_js(r'''
 detail.bindings=[binding,{...binding,id:'orphan',remote:'removed',url:'https://fixture.invalid/removed.git'}];

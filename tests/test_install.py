@@ -36,7 +36,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(version.stdout.strip(), name + ' ' + (ROOT / 'VERSION').read_text().strip())
         for name in ('bindkit_policy.py', 'bindkit_console.py', 'bindkit_sessions.py',
                      'bindkit_ssh_terminal.py', 'bindkit_db_terminal.py', 'bindkit_git_repo.py',
-                     'bindkit_git.py', 'bindkit_git_read.py'):
+                     'bindkit_git.py', 'bindkit_git_read.py', 'bindkit_git_ssh.py'):
             self.assertTrue((self.home / '.bindconsole/lib' / name).is_file())
         for name in ('index.html', 'terminals.js', 'git.js', 'vendor/xterm-6.0.0/xterm.js',
                      'vendor/xterm-6.0.0/xterm.css', 'vendor/addon-fit-0.11.0/addon-fit.js'):

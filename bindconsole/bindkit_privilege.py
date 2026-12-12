@@ -96,7 +96,8 @@ def _error(code, message):
     return {'code': code, 'message': message}
 
 
-def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, transport=None, record=None):
+def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, transport=None, record=None,
+                 login_shell=None):
     """Never send command input until sudo has started the nonce-bound wrapper.
 
     No PTY is allocated: requiretty, PAM multi-factor and interactive su are unsupported.
@@ -107,11 +108,19 @@ def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, 
     nonce = uuid.uuid4().hex
     prompt = ('BINDKIT_PROMPT_' + nonce).encode()
     marker = ('BINDKIT_STARTED_' + nonce).encode()
-    inner = "printf '%s\\n' " + shlex.quote(marker.decode()) + " >&2; exec sh -c " + shlex.quote(plan['command'])
-    if plan.get('managed'):
-        remote = 'sudo -S -p ' + shlex.quote(prompt.decode()) + ' -u ' + shlex.quote(plan['target_user']) + ' -- sh -c ' + shlex.quote(inner)
+    managed = plan.get('managed')
+    if login_shell is not None:
+        # Only the fixed handshake crosses sudo -i. Send user commands after Bash verifies UID 0.
+        inner = ('(( EUID == 0 )) && command -v base64 >/dev/null || exit 125; '
+                 'exec 3>&1 4>&2; echo ' + marker.decode() + ' >&2; exec bash --noprofile --norc -s')
+        managed = server['user'] != 'root'
+        login = 'sudo -S -p ' + prompt.decode() + ' -u root -i -- bash --noprofile --norc' if managed else 'bash -l'
+        remote = login + ' -c ' + shlex.quote(inner)
     else:
+        inner = "printf '%s\\n' " + shlex.quote(marker.decode()) + " >&2; exec sh -c " + shlex.quote(plan['command'])
         remote = 'sh -c ' + shlex.quote(inner)
+        if managed:
+            remote = 'sudo -S -p ' + prompt.decode() + ' -u ' + shlex.quote(plan['target_user']) + ' -- ' + remote
     if transport is None:
         argv = ssh_module.ssh_with_key(server['host'], server['user'], server.get('port', 22),
                                         server['key'], server.get('certificate')) + [remote]
@@ -177,8 +186,14 @@ def execute_plan(ssh_module, server, plan, vault, stdin_data=None, timeout=120, 
                     if record:
                         record('out', bytes(stdout), password)
                         record('err', bytes(stderr).replace(prompt, b''), password)
+                    if login_shell is not None:
+                        # Hand the authenticated stream to the session worker. Do not close its stdin.
+                        for stream in (proc.stdout, proc.stderr):
+                            os.set_blocking(stream.fileno(), True)
+                        login_shell.proc, proc = proc, None
+                        return _result(0, started=True, authenticated=True)
                     queue(payload)
-                elif plan.get('managed') and (stderr == prompt or stderr.endswith(b'\n' + prompt)):
+                elif managed and (stderr == prompt or stderr.endswith(b'\n' + prompt)):
                     del stderr[-len(prompt):]
                     if prompted:
                         error = _error('AUTHENTICATION_FAILED', 'Sudo authentication failed or requires an unsupported additional factor.')

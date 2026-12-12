@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,124 @@ class GitBindingTests(unittest.TestCase):
     def configs(self):
         return self.git('config', '--local', '--no-includes', '--null', '--list')
 
+    def test_site_login_reused_in_other_checkout_without_global_edits(self):
+        site = 'https://code.example:8443'
+        original = (self.home / '.gitconfig').read_bytes()
+        args = dict(site=site + '/', username='alice', password='only-in-memory', confirm_http=False)
+        with patch('bindkit_git.store_web') as store:
+            for bad in ('https://x:y@code.example', 'https://host/a?key=abc', 'http://code.example', 'ssh://bad@site'):
+                with self.assertRaises(feature.GitError):
+                    self.call('POST', ['accounts'], **dict(args, site=bad))
+            store.assert_not_called()
+            self.call('POST', ['accounts'], **args)
+            self.assertEqual(store.call_count, 1)
+            self.assertEqual(self.call('GET', ['repos'])['accounts'], [dict(site=site, username='alice')])
+            self.git('remote', 'set-url', 'office', site + '/team/a.git')
+            self.bind(username='alice')
+            other = self.home / 'second'
+            self.git('init', '-q', str(other), cwd=self.home)
+            self.git('remote', 'add', 'office', site + '/team/b.git', cwd=other)
+            self.rid = self.call('POST', ['repos'], path=str(other))['id']
+            self.bind(username='alice')
+            self.assertEqual(store.call_count, 1)
+        self.assertEqual((self.home / '.gitconfig').read_bytes(), original)
+        self.assertNotIn(args['password'], self.manager.file.read_text() + self.configs())
+
+    def test_http_explicit_consent_no_secret_preview_and_rollback_failed_store(self):
+        self.git('remote', 'set-url', 'office', 'http://work-user@code.example/team/app.git')
+        before = self.configs()
+        p = self.preview()
+        self.assertEqual(p['site'], 'http://code.example')
+        fields = dict(preview_id=p['preview_id'], password='synthetic-only')
+        with patch('bindkit_git.store_web') as store:
+            with self.assertRaises(feature.GitError): self.call('POST', ['bind'], **fields)
+            with self.assertRaises(feature.GitError):
+                self.call('POST', ['bind'], **dict(fields, confirm_http=True, password='foo\nhost=elsewhere'))
+            store.assert_not_called()
+            store.side_effect = feature.GitError('locked', 'locked')
+            with self.assertRaises(feature.GitError):
+                self.call('POST', ['bind'], **fields, confirm_http=True)
+            self.assertEqual(self.configs(), before)
+            store.side_effect = None
+            result = self.call('POST', ['bind'], **fields, confirm_http=True)
+            self.assertEqual(result['bindings'][0]['status'], 'configured')
+        self.assertNotIn(fields['password'], self.configs() + self.manager.file.read_text() +
+                         repr(self.manager.previews) + repr(result))
+
+    def test_ssh_key_and_password_bindings_are_scoped_and_reversible(self):
+        self.git('remote', 'set-url', 'office', 'ssh://dev@code.example:29418/team/r.git')
+        self.git('remote', 'set-url', 'origin', 'git@other.example:repo.git')
+        before = self.configs()
+        key = self.bind(username='dev')
+        self.assertEqual(key['auth'], 'ssh_key')
+        self.assertEqual(key['status'], 'configured')
+        command = self.git('config', '--local', 'core.sshCommand')
+        opts = dict(repo_id=self.rid, remote='origin', username='git', direction='push', index=0,
+                    use_http_path=False, auth='ssh_password')
+        with patch('bindkit_git_ssh.Vault') as vault:
+            preview = self.call('POST', ['preview'], **opts)
+            self.assertEqual(preview['site'], 'ssh://other.example')
+            with self.assertRaises(feature.GitError):
+                self.call('POST', ['bind'], preview_id=preview['preview_id'])
+            b = self.call('POST', ['bind'], preview_id=preview['preview_id'], password='synthetic-only')
+            self.assertEqual(vault.return_value.set.call_count, 1)
+        self.assertNotIn('synthetic-only', self.configs() + self.manager.file.read_text() + repr(b))
+        self.unbind(key['id'])
+        self.assertEqual(self.git('config', '--local', 'core.sshCommand'), command)
+        self.unbind(b['bindings'][1]['id'])
+        self.assertEqual(self.configs(), before)
+        self.git('config', '--local', 'core.sshCommand', 'previous-custom-command')
+        with self.assertRaises(feature.GitError):
+            self.preview(username='dev')
+        self.assertIn('previous-custom-command', self.configs())
+
+    def test_standard_git_routes_ssh_by_port_path_and_user_without_running_console(self):
+        import bindkit_git_ssh as adapter
+        lib = self.home / 'library with spaces'
+        lib.mkdir()
+        for module in ('bindkit_git_ssh.py', 'bindkit_git_repo.py', 'bindkit_askpass.py'):
+            shutil.copy(ROOT / 'bindconsole' / module, lib)
+        (lib / 'bindkit_vault.py').write_text(
+            'class VaultError(Exception): pass\nclass Vault:\n    def get(self, ref): return "x" * 12\n')
+        # A fake OpenSSH checks what Git actually passed, including forced askpass.
+        fake = lib / 'ssh'
+        fake.write_text('#!' + sys.executable + '\n' + r'''
+import os, subprocess, sys
+args = sys.argv[1:]
+if '29418' in args and args[-2:] == ['dev@code.example', "git-upload-pack '/team/repo.git'"]:
+    assert 'PreferredAuthentications=password' in args
+    assert 'StrictHostKeyChecking=yes' in args and 'x' * 12 not in repr(args)
+    assert 'x' * 12 not in repr(os.environ)
+    assert subprocess.check_output([os.environ['SSH_ASKPASS']]).strip() == b'x' * 12
+elif args[-2:] == ['git@code.example', "git-upload-pack 'other.git'"]:
+    assert 'BatchMode=yes' in args and 'PreferredAuthentications=password' not in args
+else:
+    assert '-l' not in args and 'PreferredAuthentications=password' not in args
+os.write(1, b'0000')
+''')
+        fake.chmod(0o700)
+        script = lib / 'bindkit_git_ssh.py'
+        script.write_text(script.read_text().replace("SSH = '/usr/bin/ssh'", 'SSH = ' + repr(str(fake))))
+        self.enter(patch.object(adapter, '__file__', str(script)))
+        self.git('remote', 'set-url', 'office', 'ssh://dev@code.example:29418/team/repo.git')
+        self.git('remote', 'set-url', 'origin', 'git@code.example:other.git')
+        p = self.call('POST', ['preview'], repo_id=self.rid, remote='office', direction='fetch',
+                      index=0, username='dev', auth='ssh_password', use_http_path=False)
+        with patch.object(adapter, 'Vault'):
+            b = self.call('POST', ['bind'], preview_id=p['preview_id'], password='x' * 12)['bindings'][0]
+        self.bind(remote='origin', username='git')
+        self.assertTrue(self.call('POST', ['test'], repo_id=self.rid, binding_id=b['id'])['readable'])
+        del self.manager
+        for url in ('office', 'origin', 'ssh://dev@code.example:22/team/repo.git',
+                    'ssh://dev@code.example:29418/team/b.git', 'ssh://other@code.example:29418/team/repo.git'):
+            self.git('ls-remote', '--', url)
+        for pack in ('git-receive-pack', 'git-upload-pack'):
+            args = ['-p', '29418', 'dev@code.example', pack + " '/team/repo.git'"]
+            row = dict(group='one', auth='ssh_password', url=b['url'])
+            self.assertEqual(adapter.match_binding([row], 'one', args), row)
+            self.assertIsNone(adapter.match_binding([row], 'two', args))
+            self.assertIsNone(adapter.match_binding([row], 'one', ['-o', 'HostName=other.example', *args]))
+
     def test_preview_explicit_targets_idempotence_and_rollback_without_touching_github(self):
         global_before = (self.home / '.gitconfig').read_bytes()
         before = self.configs()
@@ -98,6 +217,28 @@ class GitBindingTests(unittest.TestCase):
         self.assertIn(dest, p['login_command'])
         self.assertNotIn('new.example', p['login_command'])
         self.call('POST', ['bind'], preview_id=p['preview_id'])
+
+    def test_refresh_unbound_inventory_after_volume_change_never_migrates_a_binding(self):
+        state = json.loads(self.manager.file.read_text())
+        state['repos'][self.rid]['group'] = '0' * 64
+        self.manager.file.write_text(json.dumps(state))
+        before = self.manager.file.read_bytes()
+        self.assertTrue(self.call('GET', ['repos', self.rid])['remotes'])
+        self.assertEqual(self.manager.file.read_bytes(), before)
+        self.bind()
+        self.assertNotEqual(json.loads(self.manager.file.read_text())['repos'][self.rid]['group'], '0' * 64)
+        with patch.object(feature, '_group', return_value='1' * 64):
+            with self.assertRaises(feature.GitError):
+                self.call('GET', ['repos', self.rid])
+
+    def test_new_binding_identity_survives_device_number_change_only(self):
+        from types import SimpleNamespace
+        info = {'common': str(self.repo / '.git')}
+        with patch.object(Path, 'stat', side_effect=[SimpleNamespace(st_dev=d, st_ino=i)
+                                                    for d, i in [(1, 3), (2, 3), (2, 4)]]):
+            first, remounted, replaced = [feature._group(info) for _ in range(3)]
+        self.assertEqual(first, remounted)
+        self.assertNotEqual(remounted, replaced)
 
     def test_git_matches_components_and_refuses_ambiguous_aliases_or_prefix_paths(self):
         for name, url in [('same', self.url), ('nested', self.url + '/nested'),

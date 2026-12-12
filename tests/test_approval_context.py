@@ -40,6 +40,29 @@ class ApprovalContextTests(unittest.TestCase):
     def test_root_plan_requires_approval_even_without_sudo_text(self):
         self.assertEqual(self.gate()['decision'], 'ask')
 
+    def test_older_workers_manual_commands_and_non_session_approvals_cannot_receive_agent_root(self):
+        for requester, sid in [('ai', None), ('ai', 'older-worker'), ('web', 'manual')]:
+            gate = self.p.gate_ssh('demo', 'id', context=dict(self.context, session_id=sid), requester=requester)
+            rid = gate['request_id']
+            ap = self.p.get_approval('ssh', rid)
+            self.assertFalse(self.p.can_grant_agent_root(ap))
+            with self.assertRaises(ValueError):
+                self.p.approve_agent_root(rid, 5)
+
+    def test_persistent_root_always_requires_a_human_duration_even_with_sudo_allow(self):
+        self.p.write_policy('ssh', {'defaults': {'sudo': 'allow'}})
+        context = dict(self.context, session_id='agent', operation='agent_root')
+        gate = self.gate('sudo -i', context)
+        self.assertEqual(gate['decision'], 'ask')
+        rid = gate['request_id']
+        with self.assertRaises(ValueError):
+            self.p.approve('ssh', rid, consumes=10, ttl_s=300)
+        self.p.approve_agent_root(rid, 2)
+        self.assertTrue(self.p.end_agent_root(rid, 'agent', 'demo', 'web', '撤销'))
+        with self.p.terminal_approval_request(expected=rid):
+            self.assertEqual(self.gate('sudo -i', context)['decision'], 'deny')
+        self.assertEqual(self.gate('id')['decision'], 'allow')
+
     def test_timed_operator_permission_applies_only_to_this_humans_manual_input(self):
         self.p.write_policy('db', {'defaults': {'max_level': 'write', 'approval': {'write': True}}})
         sql = 'INSERT INTO notes VALUES (73)'

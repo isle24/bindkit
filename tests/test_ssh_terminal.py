@@ -40,16 +40,21 @@ class SSHTerminalTests(IsolatedHome):
             'import json,os,sys\n'
             'with open(os.environ["FIXTURE_SSH_LOG"],"a") as log: log.write(json.dumps(sys.argv[1:])+"\\n")\n'
             'remote=sys.argv[-1].replace("/proc/self/status", chr(34)+"$FIXTURE_PROC_STATUS"+chr(34))\n'
+            'remote=remote.replace("EUID == 0", "FIXTURE_UID == 0")\n'
             'os.execv("/bin/sh", ["/bin/sh", "-c", remote])\n')
         # The ordinary shell isolation check uses the Linux setpriv utility.
         # This shim runs the same shell locally without requesting any privilege.
         (directory / 'setpriv').write_text('#!/bin/sh\n[ "$1" = --no-new-privs ] && shift\n[ "$1" = -- ] && shift\nexec "$@"\n')
-        (directory / 'id').write_text('#!/bin/sh\nif [ "$1" = -u ]; then echo "${FIXTURE_UID:-1001}"; else exec /usr/bin/id "$@"; fi\n')
+        (directory / 'id').write_text('#!/bin/sh\nif [ "$*" = "-u -- root" ]; then echo 0; '
+                                      'elif [ "$1" = -u ]; then echo "${FIXTURE_UID:-1001}"; else exec /usr/bin/id "$@"; fi\n')
         (directory / 'sudo').write_text(
             '#!/bin/sh\nif [ "$1" = -i ]; then\n'
             '  before=$(stty -g); stty -echo; printf "fixture password: "; IFS= read -r ignored; unset ignored\n'
             '  stty "$before"; printf "\\n"; export FIXTURE_LEVEL=inside; exec /bin/sh -i\nfi\n'
-            'while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+            'if [ "$1" != -S ]; then exec "$@"; fi\n'
+            'while [ "$#" -gt 0 ] && [ "$1" != -- ]; do\n'
+            '  if [ "$1" = -i ]; then export FIXTURE_LEVEL=root FIXTURE_UID="${FIXTURE_ROOT_UID:-0}"; fi\n'
+            '  shift\ndone\nshift\nexec "$@"\n')
         (directory / 'fixture-login').write_text('#!/bin/sh\nunset ENV; exec /bin/sh -i\n')
         for path in directory.iterdir():
             path.chmod(0o700)
@@ -368,7 +373,7 @@ os.execv('''))
             batch(steps)
         self.assertEqual(first.exception.code, 'APPROVAL_REQUIRED')
         request = first.exception.details['request_id']
-        self.assertEqual(first.exception.details['ai_review_reason'], 'sudo_batch')
+        self.assertEqual(first.exception.details['ai_review_reason'], 'review_disabled')
         self.assertIn(request.encode(), self.output)
         self.assertIn('待审批，尚未执行'.encode(), self.output)
         self.assertIn(b'printf approved-end', self.output)
@@ -487,6 +492,113 @@ os.execv('''))
         for client, session_id in ((owner, sid), (other, wrong_sid)):
             self.assertEqual(client.post(url + '/' + session_id + '/close', {}).status, 200)
 
+    def test_agent_root_is_scoped_to_approved_shell_and_fixed_deadline(self):
+        terminal = self.terminal()
+        with self.assertRaises(SessionError) as request:
+            self.execute(terminal, 'sudo -i')
+        self.assertEqual(request.exception.code, 'APPROVAL_REQUIRED')
+        self.assertFalse(self.transport_log.exists())
+        rid = request.exception.details['request_id']
+        self.policy.approve_agent_root(rid, 5)
+        self.execute(terminal, 'sudo -i')
+        self.assertEqual(self.execute(terminal, 'id -u')['stdout'], '0\n')
+        other = self.terminal(identifier='other')
+        self.assertEqual(self.execute(other, 'id -u')['stdout'], '1001\n')
+        batch = self.execute(terminal, '', batch=['echo first', 'false', 'echo skipped'], as_user='root')
+        self.assertEqual((batch['exit_code'], batch['stdout']), (1, 'first\n'))
+        self.assertEqual(self.execute(terminal, 'cat', stdin='aW5wdXQ=')['stdout'], 'input')
+        with self.policy.manual_session_authorization('ssh', 'demo', terminal.sid, owner_scope='web'):
+            self.assertEqual(self.execute(terminal, 'id -u')['stdout'], '1001\n')
+        with patch('time.time', return_value=time.time() + 301):
+            self.assertTrue(terminal.check_alive())
+            self.assertEqual(self.execute(terminal, 'id -u')['stdout'], '1001\n')
+        with self.assertRaises(SessionError) as again:
+            self.execute(terminal, 'sudo -i')
+        self.assertNotEqual(again.exception.details['request_id'], rid)
+
+    def test_root_login_checks_remote_identity_before_sending_any_command(self):
+        os.environ['FIXTURE_ROOT_UID'] = '1001'
+        terminal = self.terminal()
+        with self.assertRaises(SessionError) as request:
+            self.execute(terminal, 'sudo -i')
+        self.assertEqual(request.exception.code, 'APPROVAL_REQUIRED')
+        self.policy.approve_agent_root(request.exception.details['request_id'], 5)
+        self.assertFalse(self.execute(terminal, 'sudo -i')['started'])
+        self.assertEqual(self.execute(terminal, 'id -u')['stdout'], '1001\n')
+
+    def test_critical_removal_needs_a_separate_human_decision_inside_agent_root(self):
+        terminal = self.terminal()
+        with self.assertRaises(SessionError) as login:
+            self.execute(terminal, 'sudo -i')
+        self.policy.approve_agent_root(login.exception.details['request_id'], 5)
+        self.execute(terminal, 'sudo -i')
+        cmd = 'rm -rf /srv/fixture-site'
+        with patch.object(terminal.root_shell, 'run_shell', return_value=(0, 'simulated', '')) as run:
+            with self.policy.terminal_approval_request(waiting=True), self.assertRaises(SessionError) as request:
+                self.execute(terminal, cmd)
+            run.assert_not_called()
+            rid = request.exception.details['request_id']
+            self.assertEqual(request.exception.details['ai_review_reason'], 'critical_operation')
+            self.policy.approve('ssh', rid, consumes=4)
+            with self.policy.terminal_approval_request(waiting=True, expected=rid):
+                self.assertEqual(self.execute(terminal,cmd)['stdout'],'simulated')
+            run.assert_called_once()
+            with self.assertRaises(SessionError):
+                self.execute(terminal,cmd)
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.execute(terminal, 'id -u')['stdout'],'0\n')
+        script = base64.b64encode(b'rm -rf /srv/example').decode()
+        with patch.object(terminal.root_shell,'run_shell',return_value=(0,'simulated','')) as run:
+            with self.assertRaises(SessionError) as pending:
+                self.execute(terminal,'bash -s',stdin=script)
+            self.assertEqual(pending.exception.details['ai_review_reason'],'critical_operation')
+            run.assert_not_called()
+
+    def test_plain_important_directory_removal_does_not_inherit_sudo_allow(self):
+        self.policy.write_policy('ssh', {'version': 1, 'defaults': {'sudo': 'allow'}})
+        terminal = self.terminal()
+        terminal.handle('open', {})
+        terminal.login_uid, terminal.persistent_shell = 1001, True
+        with patch.object(terminal, 'run_shell', return_value=(0, '', '')) as run:
+            with self.assertRaises(SessionError) as request:
+                self.execute(terminal, 'rm -rf /home/operator/project')
+            self.assertEqual(request.exception.details['ai_review_reason'], 'critical_operation')
+            run.assert_not_called()
+        self.assertEqual(self.execute(terminal,'sudo id -u')['exit_code'],0)
+
+    def test_sudo_login_prompt_uses_verified_credential_only_during_startup(self):
+        import bindkit_vault
+        import bindkit_password
+        self.server['login_credential_ref'] = 'verified-login'
+        self.server['login_credential_binding'] = bindkit_password.login_credential_binding(self.server)
+        self.ssh.save_state({'servers': {'demo': self.server}})
+        sudo = self.home / 'bin/sudo'
+        sudo.write_text(sudo.read_text().replace('while [ "$#" -gt 0 ]', '''
+printf '%s' "$3" >&2
+IFS= read -r secret
+test "$secret" = fixture-answer || exit 1
+unset secret
+while [ "$#" -gt 0 ]'''))
+        terminal = self.terminal()
+        with self.assertRaises(SessionError) as request:
+            self.execute(terminal, 'sudo -i')
+        rid = request.exception.details['request_id']
+        self.policy.approve_agent_root(rid, 5)
+        with patch.object(bindkit_vault.Vault, 'get', return_value='fixture-answer') as get:
+            reply = self.execute(terminal, 'sudo -i')
+            self.assertTrue(reply['authenticated'])
+            result = self.execute(terminal, 'cat', stdin=base64.b64encode(b'normal input').decode())
+            self.assertEqual(result['stdout'], 'normal input')
+            get.assert_called_once_with('verified-login')
+        for text in (self.output.decode(), json.dumps(reply), self.transport_log.read_text(),
+                     json.dumps(self.policy.read_audit('ssh'))):
+            self.assertNotIn('fixture-answer', text)
+        self.assertNotIn(b'BINDKIT_PROMPT_', self.output)
+        self.ssh.save_state({'servers': {'demo': dict(self.server, revision=2)}})
+        self.assertFalse(terminal.check_alive())
+        self.assertIsNone(terminal.root_shell)
+        self.assertFalse(self.policy.agent_root_authorized(self.policy.get_approval('ssh', rid)))
+
     def test_raw_terminal_deny_and_agent_interactive_sudo_stop_before_dispatch(self):
         self.policy.write_policy('ssh', {'version': 1, 'defaults': {'sudo': 'deny'}})
         web = self.terminal('web')
@@ -498,7 +610,8 @@ os.execv('''))
         agent.handle('open', {})
         with self.assertRaises(Exception) as rejected:
             self.execute(agent, 'sudo -i')
-        self.assertIn(rejected.exception.code, ('UNSUPPORTED_PRIVILEGE', 'SUDO_DENIED'))
+        self.assertEqual(rejected.exception.code, 'SUDO_DENIED')
+        self.assertFalse(self.transport_log.exists())
 
     @unittest.skipUnless(paramiko and shutil.which('ssh'), 'optional Paramiko and OpenSSH required')
     def test_real_openssh_forced_pty_resize_and_repeated_hidden_sudo_prompts(self):

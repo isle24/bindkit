@@ -1,4 +1,4 @@
-"""Repository-local Git credential rules. The OS helper alone handles secrets."""
+"""Repository-local Git credential rules. Passwords live only in the OS keychain."""
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -13,13 +13,15 @@ import time
 from urllib.parse import urlsplit
 
 from bindkit_console import _atomic_write_json
-from bindkit_git_repo import GitError, git, inspect_repo, safe_https, safe_remote_name, safe_repo_path, safe_username
-from bindkit_git_read import require_keychain, test_read
+from bindkit_git_repo import (GitError, account_target, git, inspect_repo, safe_web, safe_remote_name,
+                              safe_repo_path, safe_username, site_address, ssh_destination)
+from bindkit_git_read import require_keychain, store_web, test_read, test_ssh
+from bindkit_git_ssh import ssh_command, store_password
 
 FIELDS = ('helper', 'username', 'usehttppath')
 KNOWN_HELPERS = {'', 'osxkeychain', 'manager', 'manager-core', 'cache', 'store', 'libsecret', 'wincred', 'oauth'}
 BOOLS = {'true', 'false', 'yes', 'no', 'on', 'off', '0', '1'}
-PLATFORM_MESSAGE = 'Git 远端绑定和测试读取仅支持本机 macOS 与 HTTPS。远程机器和云端 Codex 不会继承本机钥匙串。'
+PLATFORM_MESSAGE = '绑定仅在本机 macOS 用户下生效。远程机器和云端 Codex 不会继承本机钥匙串。'
 
 
 def is_macos():
@@ -90,7 +92,7 @@ def _applies(repo, scope, url, cache, *, strict=False, http=False):
         try:
             # Historical partial patterns and untrusted subsections must never reach argv.
             candidate = re.sub('%2b', '+', scope, flags=re.I)
-            safe_https(candidate if urlsplit(candidate).path.strip('/') else candidate.rstrip('/') + '/probe.git')
+            safe_web(candidate if urlsplit(candidate).path.strip('/') else candidate.rstrip('/') + '/probe.git')
         except (GitError, ValueError):
             if strict:
                 raise _conflict('存在无法安全解释的凭据 URL 模式，不能证明其他账号不受影响。') from None
@@ -216,10 +218,16 @@ def _change(repo, binding, adding, finish):
         raise GitError('GIT_STATE_WRITE', '无法保存绑定信息，本次配置修改已撤销。', 500) from None
 
 
-def _group(info):
+def _group(info, bindings=()):
     common = Path(info['common'])
     stat = common.stat()
-    return hashlib.sha256(os.fsencode(common) + b'\0' + ('%s:%s' % (stat.st_dev, stat.st_ino)).encode()).hexdigest()
+    prefix = os.fsencode(common) + b'\0'
+    # v1.5.0 included the transient device number in rollback stamps. Keep
+    # those stamps intact, but let new rules survive remounting the same path.
+    legacy = hashlib.sha256(prefix + ('%s:%s' % (stat.st_dev, stat.st_ino)).encode()).hexdigest()
+    if any(b['group'] == legacy for b in bindings):
+        return legacy
+    return hashlib.sha256(prefix + str(stat.st_ino).encode()).hexdigest()
 
 
 def _commands(repo, url):
@@ -247,7 +255,7 @@ def _selection(info, selection, url, cache):
                 found = True
             if target.get('opaque'):
                 raise _conflict('仓库内有无法安全识别的目标，不能排除凭据作用域重叠。')
-            if target['protocol'] != 'https':
+            if target['protocol'] != urlsplit(url).scheme:
                 continue
             if _applies(info['path'], _context(url), target['url'], cache):
                 if not target['supported'] or remote['name'] != selection['remote'] or url != target['url']:
@@ -302,7 +310,7 @@ def _keychain_neighbors(info, sel, url, cache):
     for remote in info['remotes']:
         for target in remote['targets']:
             other = target['url']
-            if target['protocol'] != 'https' or other == url or other in checked:
+            if target['protocol'] != addr.scheme or other == url or other in checked:
                 continue
             checked.add(other)
             alt = urlsplit(other)
@@ -352,6 +360,76 @@ def _coverage(info, selection, url):
     return affected
 
 
+def _ssh_config(info, command, installed):
+    expected = [command] if installed else []
+    primary = Path(info['common']) / 'config'
+    if primary.is_symlink() or not primary.is_file() or primary.stat().st_nlink != 1:
+        raise _conflict('请先核对仓库配置文件的链接和权限。')
+    for scope in (('--local', '--no-includes'), ('--includes',)):
+        result = git(info['path'], 'config', *scope, '-z', '--get-all', 'core.sshCommand', check=False)
+        if result.returncode not in (0, 1) or result.stdout.split('\0')[:-1] != expected:
+            raise _conflict('仓库已有 SSH 命令或绑定被改动，已保留原配置。请核对 core.sshCommand。')
+
+
+def _ssh_coverage(info, entry, command, installed):
+    if os.environ.get('GIT_SSH_COMMAND') or os.environ.get('GIT_SSH_VARIANT', 'ssh') != 'ssh':
+        raise _conflict('环境变量覆盖了 Git 的 SSH 命令或类型，请先核对本机环境。')
+    affected = None
+    for path in info['worktrees']:
+        current = info if path == info['path'] else inspect_repo(path)
+        _ssh_config(current, command, installed)
+        variant = git(path, 'config', '--get', 'ssh.variant', check=False)
+        if variant.returncode != 1 and variant.stdout.strip() not in ('auto', 'ssh'):
+            raise _conflict('当前 SSH 类型不兼容 OpenSSH，请核对 ssh.variant。')
+        found = []
+        for remote in current['remotes']:
+            for t in remote['targets']:
+                if t['protocol'] != 'ssh' or t['opaque'] or ssh_destination(t['url']) != ssh_destination(entry['url']):
+                    continue
+                if not t['supported'] or remote['name'] != entry['remote'] or t['url'] != entry['url']:
+                    raise _conflict('其他 SSH 目标与所选地址重叠，不能分别指定账号。')
+                found.append(remote['name'] + ' · ' + t['direction'])
+        if (entry['remote'] + ' · ' + entry['direction'] not in found or
+                current['common'] != info['common'] or affected is not None and affected != found):
+            raise _conflict('所选 SSH 远端已变化，或共享工作树中的地址不同。')
+        affected = found
+    return affected
+
+
+def _change_ssh(info, command, adding, shared, finish):
+    # One adapter per repository. All unbound SSH targets retain the default transport.
+    _ssh_config(info, command, shared or not adding)
+    def edit(add):
+        verb = ('--add',) if add else ('--fixed-value', '--unset-all')
+        git(info['path'], 'config', '--local', *verb, 'core.sshCommand', command)
+    if not shared:
+        edit(adding)
+    try:
+        finish()
+    except (GitError, OSError):
+        if not shared:
+            _ssh_config(info, command, adding)
+            edit(not adding)
+        raise
+
+
+def _save_account(state, body, site, username, repo=None, path=''):
+    password = body['password']
+    if any(c in password for c in '\r\n\0') or len(password.encode()) > 65536:
+        raise GitError('GIT_SECRET_INVALID', '密码或令牌包含无效字符或长度超限。')
+    if site.startswith('http://') and body.get('confirm_http') is not True:
+        raise GitError('GIT_INSECURE', 'HTTP 明文传输账号和凭据，请优先使用 HTTPS，或明确确认风险。')
+    if site.startswith('ssh://'):
+        if '@' in username:
+            raise GitError('GIT_SSH_USER', '请填写 SSH 登录用户名。')
+        store_password(site, username, password)
+    else:
+        store_web(repo, site, username, password, path)
+    account = dict(site=site, username=username)
+    if not path and account not in state['accounts']:
+        state['accounts'].append(account)
+
+
 class GitRemotes:
     def __init__(self, runtime_dir):
         self.file = Path(runtime_dir) / 'git-remotes.json'
@@ -365,8 +443,13 @@ class GitRemotes:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 state = json.loads(self.file.read_text(encoding='utf-8'))
-                if set(state) != {'repos', 'bindings'}:
+                state.setdefault('accounts', [])
+                if set(state) != {'repos', 'bindings', 'accounts'} or not isinstance(state['accounts'], list):
                     raise ValueError()
+                for account in state['accounts']:
+                    if (set(account) != {'site', 'username'} or site_address(account['site']) != account['site']
+                            or not safe_username(account['username'])):
+                        raise ValueError()
                 groups = set()
                 for rid, row in state['repos'].items():
                     if (set(row) != {'path', 'group'} or not re.fullmatch('[0-9a-f]{24}', rid)
@@ -375,14 +458,22 @@ class GitRemotes:
                     safe_repo_path(row['path'])
                     groups.add(row['group'])
                 for bid, b in state['bindings'].items():
-                    if (set(b) != {'group', 'remote', 'direction', 'index', 'url', 'username', 'use_http_path', 'prior', 'add'} or
+                    extra = {'auth', 'identity'} if 'auth' in b else {'prior', 'add'}
+                    if (set(b) != {'group', 'remote', 'direction', 'index', 'url', 'username', 'use_http_path'} | extra or
                             not re.fullmatch('[0-9a-f]{24}', bid) or b['group'] not in groups or
                             b['direction'] not in ('fetch', 'push') or type(b['index']) is not int or b['index'] != 0 or
                             type(b['use_http_path']) is not bool):
                         raise ValueError()
                     safe_remote_name(b['remote'])
-                    safe_https(b['url'])
                     safe_username(b['username'])
+                    if 'auth' in b:
+                        if (b['auth'] not in ('ssh_key', 'ssh_password') or b['use_http_path'] or
+                                ssh_destination(b['url'])[0] not in (None, b['username'])):
+                            raise ValueError()
+                        if b['identity'] != '':
+                            safe_repo_path(b['identity'])
+                        continue
+                    safe_web(b['url'])
                     prior, add = b['prior'], b['add']
                     if (set(prior) != set(FIELDS) or set(add) != set(FIELDS) or
                             any(len(stamp) != 2 or type(stamp[0]) is not int or stamp[0] < 0
@@ -392,7 +483,7 @@ class GitRemotes:
                             add['usehttppath'] not in ([], ['true' if b['use_http_path'] else 'false'])):
                         raise ValueError()
             except FileNotFoundError:
-                state = {'repos': {}, 'bindings': {}}
+                state = {'repos': {}, 'bindings': {}, 'accounts': []}
             except (ValueError, KeyError, AttributeError, TypeError, GitError):
                 raise _conflict('Git 登记文件无法识别，已保留原文件。') from None
             yield state
@@ -405,8 +496,13 @@ class GitRemotes:
         if not row:
             raise GitError('GIT_REPO_UNKNOWN', '未登记此仓库。', 404)
         info = inspect_repo(row['path'])
-        if _group(info) != row['group']:
-            raise _conflict('该目录的 Git 仓库已被替换，请核对原仓库。')
+        group = _group(info, state['bindings'].values())
+        if group != row['group']:
+            # A volume remount can change st_dev. For an inventory-only entry
+            # refresh in memory. A confirmed binding persists the new identity.
+            if info['path'] != row['path'] or any(b['group'] == row['group'] for b in state['bindings'].values()):
+                raise _conflict('该目录的 Git 仓库标识已变化，请核对原仓库和绑定。')
+            row['group'] = group
         return info
 
     def _detail(self, state, rid, info):
@@ -416,11 +512,15 @@ class GitRemotes:
             if b['group'] != group:
                 continue
             row = {k: b[k] for k in ('remote', 'direction', 'index', 'url', 'username', 'use_http_path')}
-            row.update(id=bid, status='configured', login_command='', verify_command='')
+            row.update(id=bid, status='configured', login_command='', verify_command='',
+                       site=account_target(b['url'])[0], auth=b.get('auth', 'web'), identity=b.get('identity', ''))
             try:
-                _check_binding(info['path'], b)
-                _coverage(info, b, b['url'])
-                row.update(_commands(info['path'], b['url']))
+                if 'auth' in b:
+                    _ssh_coverage(info, b, ssh_command(self.file, group), True)
+                else:
+                    _check_binding(info['path'], b)
+                    _coverage(info, b, b['url'])
+                    row.update(_commands(info['path'], b['url']))
             except GitError as e:
                 row.update(status='conflict', reason=e.message)
             bindings.append(row)
@@ -429,7 +529,7 @@ class GitRemotes:
                     if remote['name'] == b['remote'] and target['url'] == b['url']:
                         target['binding_id'] = bid
         return dict(id=rid, path=info['path'], worktrees=info['worktrees'], remotes=info['remotes'],
-                    bindings=bindings, supported=is_macos(), message=PLATFORM_MESSAGE)
+                    bindings=bindings, accounts=state['accounts'], supported=is_macos(), message=PLATFORM_MESSAGE)
 
     def _plan(self, state, rid, sel):
         info = self._info(state, rid)
@@ -437,18 +537,49 @@ class GitRemotes:
         targets = [t for r in info['remotes'] if r['name'] == sel['remote'] for t in r['targets']
                    if t['direction'] == sel['direction'] and t['index'] == sel['index']]
         if not targets or not targets[0]['supported']:
-            raise GitError('GIT_TARGET_UNSUPPORTED', targets[0]['reason'] if targets else '请选择列表中的 HTTPS 目标。')
-        url = safe_https(targets[0]['url'])
+            raise GitError('GIT_TARGET_UNSUPPORTED', targets[0]['reason'] if targets else '请选择列表中的远端目标。')
+        target = targets[0]
+        url, site = target['url'], target['site']
+        group = state['repos'][rid]['group']
+        if target['username'] is not None and target['username'] != username:
+            raise _conflict('URL 已指定其他用户名，请核对远端地址。')
+        if target['protocol'] == 'ssh':
+            auth, identity = sel.get('auth', 'ssh_key'), sel.get('identity', '')
+            if (auth not in ('ssh_key', 'ssh_password') or sel['use_http_path'] or '@' in username
+                    or auth == 'ssh_password' and identity):
+                raise GitError('GIT_SSH_SETTINGS', '请选择 SSH 密钥或 SSH 密码并核对登录名。')
+            if identity:
+                identity = safe_repo_path(os.path.expanduser(identity))
+                if not Path(identity).is_file() or identity.endswith('.pub'):
+                    raise GitError('GIT_IDENTITY', '请指定本机已有的 SSH 私钥文件路径，无需填写私钥内容。')
+            entry = dict(sel, group=group, url=url, auth=auth, identity=identity)
+            existing = None
+            managed = {i: b for i, b in state['bindings'].items() if 'auth' in b and b['group'] == group}
+            for bid, b in managed.items():
+                if ssh_destination(b['url']) == ssh_destination(url):
+                    if b != entry:
+                        raise _conflict('此 SSH 目标已有其他绑定，请先核对并解绑。')
+                    existing = bid
+            affected = _ssh_coverage(info, entry, ssh_command(self.file, group), bool(managed))
+            preview = dict(scope='local · ' + str(Path(info['common']) / 'config') + ' · ' + url,
+                           affected=affected, worktrees=info['worktrees'], site=site, auth=auth,
+                           username=username, identity=identity, use_http_path=False,
+                           changes=['仅在此仓库配置 core.sshCommand，按 SSH 登录名、主机、端口和路径匹配。',
+                                    'SSH 密钥 · ' + (identity or '系统默认密钥或 ssh-agent') if auth == 'ssh_key'
+                                    else '直连服务器，自动使用此站点的 SSH 登录密码。'])
+            return info, entry, preview, existing
+        if 'auth' in sel or 'identity' in sel:
+            raise GitError('GIT_FIELDS', '网站账号不支持 SSH 选项。')
         addr = urlsplit(url)
-        if addr.username is not None and addr.username != username:
-            raise _conflict('URL 已指定其他用户名，不能用 credential.username 替换。')
         affected = _coverage(info, sel, url)
         existing = None
-        group = state['repos'][rid]['group']
         for bid, b in state['bindings'].items():
+            if 'auth' in b:
+                continue
             a = urlsplit(b['url'])
-            if (a.hostname == addr.hostname and (a.port == addr.port or not a.port or not addr.port)
+            if (a.scheme == addr.scheme and a.hostname == addr.hostname and (a.port == addr.port or not a.port or not addr.port)
                     and b['username'] == username and (a.path.strip('/') != addr.path.strip('/') or a.port != addr.port)
+                    and (b['use_http_path'] or sel['use_http_path'] or a.port != addr.port)
                     and not (b['use_http_path'] and sel['use_http_path'] and a.path.strip('/') != addr.path.strip('/'))):
                 raise _conflict('同主机和账号已有另一条绑定。需要区分 Token 时，请为不同仓库路径都开启按路径区分，并核对端口。')
             if b['group'] != group:
@@ -469,7 +600,7 @@ class GitRemotes:
                          prior={k: _stamp(group, v) for k, v in before.items()})
         require_keychain(info['path'])
         preview = dict(scope='local · ' + str(Path(info['common']) / 'config') + ' · credential.' + _context(url),
-                       affected=affected, worktrees=info['worktrees'], username=username,
+                       affected=affected, worktrees=info['worktrees'], username=username, site=site, auth='web',
                        use_http_path=sel['use_http_path'], **_commands(info['path'], url))
         changes = ['%s 新增 %s' % (k, '、'.join(v if v else '空值（重置继承的助手）' for v in entry['add'][k]))
                    for k in FIELDS if entry['add'][k] and not existing]
@@ -478,6 +609,7 @@ class GitRemotes:
 
     def request(self, method, parts, body, session, audit=None):
         routes = {('GET', 'repos'): set(), ('POST', 'repos'): {'path'},
+                  ('POST', 'accounts'): {'site', 'username', 'password', 'confirm_http'},
                   ('POST', 'preview'): {'repo_id', 'remote', 'direction', 'index', 'username', 'use_http_path'},
                   ('POST', 'bind'): {'preview_id'}, ('POST', 'test'): {'repo_id', 'binding_id'},
                   ('POST', 'unbind'): {'repo_id', 'binding_id'}}
@@ -485,28 +617,36 @@ class GitRemotes:
         fields = set() if detail else routes.get((method, parts[0])) if len(parts) == 1 else None
         if fields is None:
             raise GitError('GIT_ROUTE_UNKNOWN', 'Git 接口或请求方法不受支持。', 404)
-        if not isinstance(body, dict) or set(body) != fields:
-            raise GitError('GIT_FIELDS', 'Git 请求仅接受所选目标与账号设置，不接收密码或 Token。')
-        for k in fields - {'index', 'use_http_path'}:
+        action = parts[0]
+        optional = {'preview': {'auth', 'identity'}, 'bind': {'password', 'confirm_http'}}.get(action, set())
+        if not isinstance(body, dict) or not fields <= set(body) <= fields | optional:
+            raise GitError('GIT_FIELDS', 'Git 请求字段不正确。凭据只能在确认保存时提交。')
+        for k in set(body) - {'index', 'use_http_path', 'confirm_http'}:
             if not isinstance(body[k], str) or not body[k]:
                 raise GitError('GIT_FIELDS', 'Git 请求参数无效。')
-        action = parts[0]
+        if 'confirm_http' in body and type(body['confirm_http']) is not bool:
+            raise GitError('GIT_FIELDS', '请核对 HTTP 确认选项。')
         if action != 'repos' and not is_macos():
             raise GitError('GIT_PLATFORM', PLATFORM_MESSAGE)
         if action == 'preview' and (body['direction'] not in ('fetch', 'push') or type(body['index']) is not int
                                     or body['index'] < 0 or type(body['use_http_path']) is not bool):
-            raise GitError('GIT_FIELDS', '请选择一个 HTTPS 目标与有效的路径设置。')
+            raise GitError('GIT_FIELDS', '请选择一个远端目标与有效的路径设置。')
         with self._state() as state:
+            if action == 'accounts':
+                site, username = site_address(body['site']), safe_username(body['username'])
+                _save_account(state, body, site, username)
+                _atomic_write_json(self.file, state)
+                return dict(accounts=state['accounts'])
             if action == 'repos':
                 if detail:
                     return self._detail(state, parts[1], self._info(state, parts[1]))
                 if method == 'GET':
-                    return dict(supported=is_macos(), message=PLATFORM_MESSAGE,
+                    return dict(supported=is_macos(), message=PLATFORM_MESSAGE, accounts=state['accounts'],
                                 repos=[{'id': i, 'path': r['path']} for i, r in state['repos'].items()])
                 if not is_macos():
                     raise GitError('GIT_PLATFORM', PLATFORM_MESSAGE)
                 info = inspect_repo(body['path'])
-                group = _group(info)
+                group = _group(info, state['bindings'].values())
                 for rid, r in state['repos'].items():
                     if r['path'] == info['path']:
                         return self._detail(state, rid, self._info(state, rid))
@@ -536,13 +676,35 @@ class GitRemotes:
                     raise _conflict('该确认对应的绑定已撤销，请重新预览。')
                 if saved['entry'] != entry or any(saved['preview'][k] != v for k, v in preview.items() if k != 'changes'):
                     raise _conflict('预览后目标或配置已变化，请重新预览。')
+                site = preview['site']
+                if site.startswith('http://') and body.get('confirm_http') is not True:
+                    raise GitError('GIT_INSECURE', 'HTTP 会明文传输凭据，需明确确认风险后再绑定。')
+                if 'password' in body and entry.get('auth') == 'ssh_key':
+                    raise GitError('GIT_FIELDS', 'SSH 密钥模式不接收密码。')
+                if (entry.get('auth') == 'ssh_password' and 'password' not in body
+                        and dict(site=site, username=entry['username']) not in state['accounts']):
+                    raise GitError('GIT_PASSWORD_REQUIRED', '首次使用此账号需要填写 SSH 登录密码。')
+                if saved.get('bound') and 'password' in body:
+                    raise _conflict('本次确认已完成，更新凭据请重新预览。')
+                def finish():
+                    if 'auth' in entry:
+                        _ssh_coverage(self._info(state, rid), entry, ssh_command(self.file, entry['group']), True)
+                    else:
+                        _coverage(self._info(state, rid), entry, entry['url'])
+                    if 'password' in body:
+                        path = urlsplit(entry['url']).path.strip('/') if entry['use_http_path'] else ''
+                        _save_account(state, body, site, entry['username'], info['path'], path)
+                    _atomic_write_json(self.file, state)
                 if not bid:
                     bid = secrets.token_hex(12)
+                    shared = any('auth' in b and b['group'] == entry['group'] for b in state['bindings'].values())
                     state['bindings'][bid] = entry
-                    def finish():
-                        _coverage(self._info(state, rid), entry, entry['url'])
-                        _atomic_write_json(self.file, state)
-                    _change(info['path'], entry, True, finish)
+                    if 'auth' in entry:
+                        _change_ssh(info, ssh_command(self.file, entry['group']), True, shared, finish)
+                    else:
+                        _change(info['path'], entry, True, finish)
+                elif 'password' in body:
+                    finish()
                 saved['bound'] = bid
                 return self._detail(state, rid, info)
             rid, bid = body['repo_id'], body['binding_id']
@@ -554,15 +716,26 @@ class GitRemotes:
                 raise GitError('GIT_BINDING_UNKNOWN', '此仓库没有该绑定。', 404)
             if audit is not None:
                 audit['target'] = rid + '/' + b['remote'] + ' · ' + b['direction']
-            if action == 'unbind':
+            if 'auth' in b:
+                command = ssh_command(self.file, b['group'])
+                if action == 'unbind':
+                    del state['bindings'][bid]
+                    shared = any('auth' in other and other['group'] == b['group'] for other in state['bindings'].values())
+                    _change_ssh(info, command, False, shared, lambda: _atomic_write_json(self.file, state))
+                    return self._detail(state, rid, info)
+                _ssh_coverage(info, b, command, True)
+            elif action == 'unbind':
                 # Removing owned keys is still safe after a remote rename or a URL change.
                 _check_binding(info['path'], b)
                 _config_order(info, b['url'], {})
                 del state['bindings'][bid]
                 _change(info['path'], b, False, lambda: _atomic_write_json(self.file, state))
                 return self._detail(state, rid, info)
-            _check_binding(info['path'], b)
-            _coverage(info, b, b['url'])
+            else:
+                _check_binding(info['path'], b)
+                _coverage(info, b, b['url'])
+        if 'auth' in b:
+            return test_ssh(info['path'], b['url'], command)
         return test_read(info['path'], b['url'], b['username'], b['use_http_path'])
 
 
@@ -571,9 +744,11 @@ def web_dispatch(app, session, method, parts, body, source):
     with admin.lock:
         if not hasattr(admin, 'git_remotes'):
             admin.git_remotes = GitRemotes(app.runtime_dir)
-    action = parts[0] if len(parts) == 1 and parts[0] in ('test', 'bind', 'unbind') else None
+    action = parts[0] if len(parts) == 1 and parts[0] in ('test', 'bind', 'unbind', 'accounts') else None
     audit = {}
     try:
+        if isinstance(body, dict) and 'password' in body and source not in ('127.0.0.1', '::1'):
+            raise GitError('GIT_LOCAL_ONLY', '仅可在本机 127.0.0.1 控制台保存凭据。', 403)
         data = admin.git_remotes.request(method, parts, body, session.nonce, audit)
     except Exception as exc:
         # Git/config/OS diagnostics and malformed state can contain credentials.

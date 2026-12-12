@@ -166,6 +166,35 @@ class AITests(unittest.TestCase):
         self.assertFalse(b'private-sql-fixture' in (self.c.home / 'jobs.sqlite').read_bytes())
         self.assertTrue(self.c.process_one(self.policy))
         self.assertEqual(self.provider.payloads[0]['sql'], redact_sql(sql))
+
+    def test_ssh_batch_queue_redacts_every_step_and_preserves_the_order(self):
+        self.enable()
+        steps = ['cd /srv/app', 'export token=test-secret', 'systemctl reload app']
+        visible = ['cd /srv/app', 'export token=***', 'systemctl reload app']
+        self.policy.ap.update(action='sudo_batch', single_use=True, target=json.dumps({'commands':visible}))
+        context = dict(self.ctx, operation='sudo_batch', commands=steps)
+        del context['command']
+        job = self.c.enqueue('ssh', 'apr_test', context)
+        self.assertNotIn(b'test-secret', (self.c.home / 'jobs.sqlite').read_bytes())
+        self.assertTrue(self.c.process_one(self.policy))
+        self.assertEqual(self.c.job_result(job)['decision'], 'approve')
+        self.assertEqual(self.provider.payloads[0]['commands'], visible)
+
+    def test_smaller_batch_cannot_approve_a_larger_one(self):
+        self.enable()
+        self.policy.ap.update(action='sudo_batch', single_use=True, target=json.dumps({'commands':['id','pwd']}))
+        self.ctx.update(operation='sudo_batch', commands=['id'])
+        self.assertEqual(self.review()['decision'], 'human')
+        self.assertFalse(self.provider.payloads)
+
+    def test_older_ssh_session_cannot_delegate_critical_removal_to_ai(self):
+        self.enable()
+        for cmd in ['sudo rm -rf /', 'rm -r -- /srv/production']:
+            with self.subTest(command=cmd):
+                self.ctx.update(operation='sudo',command=cmd,protected=False)
+                self.assertEqual(self.review(), {'decision':'human','reason':'critical_operation'})
+        self.assertFalse(self.provider.payloads)
+        self.assertFalse(self.policy.calls)
     def test_cancel_during_model_call_prevents_approval(self):
         self.enable(); job = self.c.enqueue('ssh', 'apr_test', self.ctx)
         self.provider.hook = lambda: self.c.cancel(job)
@@ -229,6 +258,10 @@ class AITests(unittest.TestCase):
             self.assertTrue(provider.test_connection(3)['connected'])
             self.assertIn('chat', calls['probe'])
             self.assertEqual(provider.review({'operation': 'exec'}, 3)['decision'], 'human')
+            self.assertNotIn('routine SSH',calls['request']['messages'][0]['content'])
+            provider.review({'operation':'as_user','command':'id'}, 3)
+            self.assertIn('routine SSH',calls['request']['messages'][0]['content'])
+            self.assertIn('important directories',calls['request']['messages'][0]['content'])
         self.assertEqual(calls['client']['max_retries'], 0)
         self.assertNotIn('tools', calls['request'])
         self.assertEqual(len(calls['request']['messages']), 2)

@@ -1,6 +1,6 @@
 # 在 Mac 上为已有 Git 远端选择账号
 
-适用于已经 clone 到本机的仓库和 HTTPS 地址。终端、BindKit 和本机 Codex 应使用同一 macOS 用户及同一套 Git。建议使用 Git 2.36 或更新版本。绑定后仍使用标准的 `git fetch`、`git pull`、`git push`，控制台可以关闭。不带 remote 名时仍按现有上游和默认配置选择远端。需要读取另一个远端时，照常执行 `git fetch office` 等标准命令。远程机器、容器和云端 Codex 不会继承这台 Mac 的登录钥匙串。
+适用于已 clone 到本机的 SSH、HTTPS 和 HTTP 仓库。终端、BindKit 和本机 Codex 应使用同一 macOS 用户及同一套 Git。建议使用 Git 2.36 或更新版本。绑定后仍使用标准的 `git fetch`、`git pull`、`git push`，控制台可以关闭。只做本地 `git commit` 时不需要远端认证。不带 remote 名时仍按现有上游和默认配置选择远端。远程机器、容器和云端 Codex 不会继承这台 Mac 的登录钥匙串。
 
 ## 1. 添加仓库
 
@@ -8,24 +8,40 @@
 
 点 **添加本地仓库**，填写已 clone 的工作树根目录绝对路径。这里的路径属于运行后台的 Mac。后台通过 Git 验证目录，只列出你主动添加的仓库。Linux 可继续使用原 SSH 和数据库功能，不能执行 Git 绑定或测试。
 
-## 2. 绑定非默认远端
+## 2. 添加站点账号并绑定
+
+在本机 [Git 远端](http://127.0.0.1:8790/ssh/#/git) 点 **添加站点账号**。填写站点根地址，例如 `https://code.example:8443`，省略用户名和仓库路径。填写账号和 Git 服务允许的密码或令牌后保存。后台只接受来自回环地址的凭据写入。密码随此次提交进入本机后台，保存到系统钥匙串。预览、审计和登记文件不包含密码。保存本身不会访问远端或改写全局 Git 配置。
+
+协议、主机、端口和用户名应与远端匹配。HTTP 会明文传输账号与凭据，绑定与保存时需要单独确认。优先使用 HTTPS。相同站点和账号共用凭据，更新时其他使用该条目的仓库也会获取新值。**已保存的站点账号** 只展示本页登记的账号，钥匙串中的条目过期或被移除时可点 **更新凭据**。
 
 1. 在远端列表找到要配置的 remote，例如 `office`。保留已能正常使用的 `origin`。
-2. 核对 fetch 和 push 的协议与目标。两者相同时，一条规则同时适用于两者。若单独配置了不同的 pushurl，分别选、分别预览。一个 HTTPS 目标可以和同一 remote 中只走 SSH key 的另一方向并存。
+2. 核对 fetch 和 push 的协议与目标。两者相同时，一条规则同时适用于两者。若单独配置了不同的 pushurl，分别选、分别预览。SSH 与 HTTPS 可分别用于同一 remote 的两个方向。
 3. 填写该 Git 服务的**用户名**。同一个主机、同一个账号若为不同仓库发放不同 Token，请为相关绑定都勾选 **按仓库路径区分凭据**。未勾选时，钥匙串可共用同主机、同账号的凭据。已有 URL 自带的用户名优先于配置，需与输入一致。
-4. 点 **预览变更**，检查配置文件、匹配 URL、账号、受影响的 remote 和方向，以及共享配置的工作树，再确认。网页不提供密码输入框，不会向 Git 服务器发起首次登录。
+4. 点 **预览变更**，检查配置文件、匹配 URL、账号、受影响的 remote 和方向，以及共享配置的工作树，再确认。已有凭据可留空复用。也可以在确认页直接填写密码或令牌。每个仓库分别确认绑定一次。
 
-BindKit 只用 Git 的 local 配置命令添加所选完整 URL 的 `credential.username`、`useHttpPath` 和助手项。所选作用域用空的 helper 重置继承链，再用 `osxkeychain`。其他目标继续使用原有助手，包括 GitHub 的 OAuth 助手。规则的路径按 Git 的路径段前缀匹配，端口和 URL 中的用户名也参与匹配。新增或调整 remote 后请重新查看范围。[Git 凭据匹配说明](https://git-scm.com/docs/gitcredentials)
+对 HTTPS 和 HTTP，BindKit 用 Git 的 local 配置命令添加所选完整 URL 的 `credential.username`、`useHttpPath` 和助手项。所选作用域用空的 helper 重置继承链，再用 `osxkeychain`。其他目标继续使用原有助手，包括 GitHub 的 OAuth 助手。规则的路径按 Git 的路径段前缀匹配，端口和 URL 中的用户名也参与匹配。新增或调整 remote 后请重新查看范围。[Git 凭据匹配说明](https://git-scm.com/docs/gitcredentials)
 
 同主机上，如果未选远端的钥匙串助手没有明确账号或路径，首次保存新凭据可能影响它的查找结果。预览会阻止这种绑定。选择不同账号时需要能确认另一个远端使用的账号。需要独立 Token 时，请为不同路径都使用路径级凭据。如果当前用户有非空的 curl netrc 文件，后台无法确定原生 Git 会不会从中选择不同账号，会停止绑定。程序不会读取该文件里的账号或密码。后台运行环境覆盖了目标的凭据配置、地址或 TLS 时，也会提示先核对环境。
 
 linked worktree 通常共享同一份 local 配置。预览会列出共享工作树，并分别检查它们解析到的目标及生效的配置来源。两个别名指向同一 URL、路径范围重叠、相关方向有多个 URL、启用地址重写、配置包含无法安全恢复的助手参数或后续配置可能覆盖绑定时，页面会给出原因。不会改写 remote URL、include 文件、全局配置、分支、提交身份或 hooks。IPv6 字面量暂不绑定，使用 DNS 名称可避免系统助手解析主机和端口时的歧义。
 
-## 3. 本人在终端首次认证
+## 3. 选择认证方式
 
-复制绑定卡片上的 **首次认证** 命令，在自己的终端运行。命令使用 `git -C` 和选定的 HTTPS 地址，即使选的是独立 pushurl，也不会误读默认 fetch 地址。Git 在需要认证时提示输入密码或 Token，部分系统还会弹出钥匙串授权。已配置用户名或钥匙串已有适用条目时，Git 可能跳过相应提示。
+### SSH 密钥和密码
 
-GitHub 的 Git HTTPS 已停用账号密码。使用该站点时，在终端的密码提示处输入有相应仓库读取权限的个人访问令牌（PAT）。其他 Git 服务按服务端允许的方式输入。只在本机 Git 的交互提示中输入秘密，不要将其放在 URL、命令参数、环境变量、聊天或 Web 表单中。[GitHub 命令行认证说明](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github#https)
+支持 `git@code.example:group/project.git` 和 `ssh://dev@code.example:29418/team/project.git`。SSH 远端在 **配置绑定** 中选择认证方式。
+
+- **SSH 密钥** 使用系统 OpenSSH、默认密钥或 ssh-agent。可指定本机已有私钥文件的路径。请本人在 Git 网站登记对应公钥，有口令的私钥可先加入 ssh-agent 或 macOS 钥匙串。首次连接前先核验主机指纹，未知或已变化的主机密钥会阻止自动登录。
+- **SSH 登录密码** 仅适用于允许 SSH 密码认证的服务器，需安装 `bash install.sh --with-integrations`。可在站点地址填 `ssh://code.example:2222` 或直接在绑定时保存。它按原地址直连，忽略 SSH 配置别名和代理，从系统钥匙串取出对应 SSH 密码，通过临时内存通道交给 OpenSSH。不会调用网站令牌。
+- 如果服务器是 Gerrit，通常在账号设置中登记 SSH 公钥。使用 HTTP(S) 时按服务器要求生成 Git HTTP 凭据或使用组织提供的认证方式。[Gerrit 上传与认证说明](https://gerrit-review.googlesource.com/Documentation/user-upload.html)
+
+SSH 绑定使用仓库级 `core.sshCommand`，保留已有自定义配置并提示冲突。绑定按登录名、主机、显式端口和仓库路径匹配，其他 SSH 目标沿用系统 SSH。解绑最后一项后移除此命令。请保留本机 BindKit 安装和登记文件，卸载前先解绑。
+
+### HTTPS 或 HTTP 终端首次认证（可选）
+
+如果尚未在本机控制台保存凭据，可复制绑定卡片上的 **首次认证** 命令，在自己的终端运行。命令使用 `git -C` 和选定的地址，即使选的是独立 pushurl，也不会误读默认 fetch 地址。Git 在需要认证时提示输入密码或 Token，部分系统还会弹出钥匙串授权。
+
+GitHub 的 Git HTTPS 使用个人访问令牌（PAT）。其他 Git 服务按服务端允许的方式输入。不要将密码或令牌放在 URL、命令参数、环境变量或聊天中。[GitHub 命令行认证说明](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github#https)
 
 成功认证后由原生 Git 调用 osxkeychain 保存凭据。公开仓库可能直接匿名返回，因而根本没有发生认证。BindKit 不查询钥匙串原值，不保存第二份密码。若当前 Git 缺少 osxkeychain、钥匙串锁定或无访问权限，请检查实际使用的 Git 安装，解锁登录钥匙串，再由本人重试。不会改用明文存储。
 
@@ -39,12 +55,12 @@ GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false SSH_ASKPASS=/usr/bin/false git 
 
 保留退出状态和读取结论即可。私有仓库成功返回引用，说明这个本地环境当时可以读取该目标。成功但没有任何引用可能是空仓库，缺少 HEAD 也不等于认证失败。不要据此推断有写权限，更不要用推送做测试。若失败，让本人在终端检查账号、凭据、权限和网络，Codex 无需知道密码。
 
-页面上的 **测试读取** 同样只运行限时 15 秒的 `git ls-remote`。它在所选目录运行，隔离原仓库的网络配置、外部助手、AskPass 和调试输出，只允许 HTTPS，并限制原生助手为读取。测试只在此次 Git 进程内清空助手链并启用读取适配器。认证成功时的 `store` 和被拒时的 `erase` 都不会转发，凭据由 osxkeychain 通过标准管道直接交给 Git。首次登录和日后直接执行的 Git 命令继续使用正常的原生助手。这个探测和上面使用日常配置的 Codex 验收各有用途。企业代理、重定向、自定义 CA 或系统钥匙串授权也可能影响结果。
+页面上的 **测试读取** 运行限时 15 秒的 `git ls-remote`，只允许目标协议。SSH 使用受管的 SSH 命令。HTTP(S) 隔离原仓库的网络配置、外部助手、AskPass 和调试输出。测试期间只向 osxkeychain 转发读取请求，认证成功时的 `store` 和被拒时的 `erase` 都不会转发。企业代理、重定向、自定义 CA 或系统钥匙串授权也可能影响结果。
 
 | 页面结果 | 含义 |
 |---|---|
 | 可读 / 未公布 HEAD / 未公布引用 | 本次读取成功，可能匿名。与凭据是否有效、能否 push 分开判断 |
-| 钥匙串未提供凭据 | 请本人在本机终端完成首次认证 |
+| 钥匙串未提供凭据 | 在本机更新凭据或用 Git 终端首次认证 |
 | 认证或授权失败 | 服务端可能隐藏私有仓库的存在，不能据此判断一定是密码错 |
 | 拒绝读取（403） | 检查账号授权、组织策略与网络访问限制 |
 | 网络、TLS、超时或钥匙串不可用 | 按提示检查对应环节，不自动重试错误凭据，不关闭证书验证 |
@@ -60,8 +76,8 @@ GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false SSH_ASKPASS=/usr/bin/false git 
 
 ## 开发者如何复现按钮与终端的差别
 
-在源码目录运行 `python3 -m unittest discover -s tests -p test_git_native.py -v`。用例启动只监听回环的、需要认证的 HTTPS 服务，使用临时 CA、临时 HOME、两个一次性账号和模拟钥匙串助手。它通过以下步骤验证行为，测试结束即清理这些数据。
+在源码目录运行 `python3 -m unittest discover -s tests -p test_git_native.py -v`。用例启动只监听回环的、需要认证的 HTTPS 和 HTTP 服务，使用临时 CA、临时 HOME、两个一次性账号和模拟钥匙串助手。它通过以下步骤验证行为，测试结束即清理这些数据。
 
-1. 从已登录的控制台 API 绑定两个目标，在测试终端（PTY）中执行页面给出的首次认证命令。Git 成功后，模拟助手收到 `store`。
+1. 从已登录的控制台 API 绑定两个目标。一个通过测试终端（PTY）完成首次认证，另一个在绑定确认时直接保存。模拟助手都收到 `store`。
 2. 对每个目标分别允许和拒绝读取，调用页面使用的测试接口。两种情况下模拟助手均只收到一次 `get`，其他助手没有被调用。拒绝后恢复服务器授权，原凭据仍然可用。
 3. 关闭控制台，用普通 `git ls-remote` 无交互读取两个 remote，检查对应账号、路径及返回引用。真实登录钥匙串和托管私库的人工验收仍按第 3、4 节完成。

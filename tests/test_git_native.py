@@ -1,6 +1,6 @@
-"""After shutting the console down, stock Git reads a loopback HTTPS fixture.
+"""After shutting the console down, stock Git reads a loopback HTTP(S) fixture.
 
-Use the real HTTPS transport, a private temporary CA and a synthetic helper.
+Use the real Git transports, a private temporary CA and a synthetic helper.
 No host credential helpers, remote systems, pushes or Keychain items are used.
 """
 import base64
@@ -30,6 +30,11 @@ from test_console import TestClient
 class NativeGitTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('openssl') and shutil.which('git'), 'requires openssl and Git HTTPS')
     def test_standard_git_after_console_shutdown_selects_account_and_path(self):
+        for scheme in ('https', 'http'):
+            with self.subTest(scheme=scheme):
+                self.check_web_auth(scheme)
+
+    def check_web_auth(self, scheme):
         with ExitStack() as stack:
             home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
             env = {'HOME': str(home), 'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1',
@@ -51,6 +56,10 @@ class NativeGitTests(unittest.TestCase):
             passwords = {u: secrets.token_urlsafe(30) for u in ('alice+work', 'bob')}
             reject = False
             class Refs(BaseHTTPRequestHandler):
+                # Keep the challenge and authenticated retry on the same TLS
+                # connection. Both responses have an explicit Content-Length.
+                protocol_version = 'HTTP/1.1'
+
                 def do_GET(self):
                     path = self.path.split('?')[0]
                     user = 'alice+work' if path.startswith('/alpha+team.git/') else 'bob'
@@ -75,9 +84,10 @@ class NativeGitTests(unittest.TestCase):
                     pass
 
             remote = ThreadingHTTPServer(('127.0.0.1', 0), Refs)
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(str(home / 'ca.crt'), str(home / 'tls.key'))
-            remote.socket = tls.wrap_socket(remote.socket, server_side=True)
+            if scheme == 'https':
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.load_cert_chain(str(home / 'ca.crt'), str(home / 'tls.key'))
+                remote.socket = tls.wrap_socket(remote.socket, server_side=True)
             thread = threading.Thread(target=remote.serve_forever, daemon=True)
             thread.start()
             stack.callback(thread.join, 2)
@@ -86,16 +96,16 @@ class NativeGitTests(unittest.TestCase):
             port = remote.server_address[1]
             git('remote', 'add', 'origin', 'https://github.com/example/example.git')
             for name in ('alpha', 'beta'):
-                git('remote', 'add', name, ('https://alice+work@localhost:%s/alpha+team.git' % port if name == 'alpha'
-                                           else 'https://localhost:%s/beta.git' % port))
+                git('remote', 'add', name, scheme + ('://alice+work@localhost:%s/alpha+team.git' % port if name == 'alpha'
+                                                     else '://localhost:%s/beta.git' % port))
             git('config', '--global', 'http.sslCAInfo', str(home / 'ca.crt'))
             git('config', '--global', 'credential.helper', 'manager')
             original_global = (home / '.gitconfig').read_bytes()
             bin_dir = home / 'helpers'
             bin_dir.mkdir()
-            real_https = Path(git('--exec-path').strip()) / 'git-remote-https'
-            self.assertTrue(real_https.is_file(), 'test requires the native Git HTTPS transport')
-            (bin_dir / 'git-remote-https').symlink_to(real_https)
+            transport = Path(git('--exec-path').strip()) / ('git-remote-' + scheme)
+            self.assertTrue(transport.is_file(), 'test requires the native Git web transport')
+            (bin_dir / transport.name).symlink_to(transport)
             helper = bin_dir / 'git-credential-osxkeychain'
             helper.write_text('#!' + sys.executable + '\n' + """
 import os, pathlib, sys
@@ -123,7 +133,7 @@ elif op == 'erase' and item.exists():
             fallback = bin_dir / 'git-credential-manager'
             fallback.write_text('#!/bin/sh\n: > "$(dirname "$0")/unexpected-default-helper"\nexit 1\n')
             fallback.chmod(0o755)
-            # Only test discovery is substituted. The API uses the real TLS transport and
+            # Only test discovery is substituted. The API uses the real HTTP(S) transport and
             # the production get-only adapter. Inject a preceding helper to verify a chain reset.
             git_bin = shutil.which('git')
             def fixture_tools(_home, child_env, _repo, for_store=False):
@@ -148,8 +158,14 @@ elif op == 'erase' and item.exists():
                     p = client.post('/api/git/preview', dict(repo_id=rid, remote=alias, direction='fetch',
                                                             index=0, username=user, use_http_path=True))
                     self.assertEqual(p.status, 200, p.text)
-                    bound = client.post('/api/git/bind', {'preview_id': p.data['preview_id']})
+                    confirm = {'preview_id': p.data['preview_id']}
+                    if scheme == 'http':
+                        confirm['confirm_http'] = True
+                    if alias == 'beta':
+                        confirm['password'] = passwords[user]
+                    bound = client.post('/api/git/bind', confirm)
                     self.assertEqual(bound.status, 200, bound.text)
+                    self.assertFalse(passwords[user] in bound.text)
                     bid = next(b['id'] for b in bound.data['bindings'] if b['remote'] == alias)
                     verify_command = p.data['verify_command']
                     # A disposable test operator types into a real PTY. No password in argv/env.
@@ -184,10 +200,11 @@ finally:
 _, status = os.waitpid(pid, 0)
 sys.exit(0 if typed and status == 0 else 1)
 """
-                    subprocess.run([sys.executable, '-c', operator, *shlex.split(p.data['login_command'])],
-                                   cwd=repo, env=dict(env, GIT_EXEC_PATH=str(bin_dir)),
-                                   input=(passwords[user] + '\n').encode(), stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, check=True, timeout=12)
+                    if alias == 'alpha':
+                        subprocess.run([sys.executable, '-c', operator, *shlex.split(p.data['login_command'])],
+                                       cwd=repo, env=dict(env, GIT_EXEC_PATH=str(bin_dir)),
+                                       input=(passwords[user] + '\n').encode(), stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, check=True, timeout=12)
                     ops = bin_dir / 'operations'
                     self.assertIn('store ' + user, ops.read_text().splitlines())
                     for reject in (False, True):

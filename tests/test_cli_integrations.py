@@ -179,6 +179,97 @@ class CLIIntegrationTests(unittest.TestCase):
         self.assertNotIn('untrusted-private-fixture', json.dumps([gate, card]))
         with self.assertRaises(ValueError):
             self.policy.approve('ssh', gate['request_id'], decided_by='ai')
+
+    def test_ssh_routine_commands_and_data_transfers_reach_independent_ai(self):
+        from test_ai import FakeProvider, FakeVault
+        provider = FakeProvider()
+        controller = bindkit_ai.ReviewController(provider=provider, vault=FakeVault())
+        controller.save_config({'mode':'auto','model':'synthetic','scopes':{'ssh':['demo'],'db':[]}})
+        self.review.side_effect = controller.review
+        args = types.SimpleNamespace(name='demo', as_user='root', timeout=5)
+        terminal = Mock(sid='routine-session', root_shell=None)
+        for command, data in [('sh -c id', None), ('find /var/log -name "*.log" | head', None),
+                              ('cd /srv/app && git status && systemctl reload app', None),
+                              ('echo "$(date)" && ls /tmp/*.log', None),
+                              ('ls /etc/nginx/conf.d/*.conf', None), ('rm -f /opt/app/run/old.pid', None),
+                              ('rm -rf /tmp/deploy-staging', None),
+                              ('umask 077 && cat > /tmp/app.tar.gz && sha256sum /tmp/app.tar.gz',b'sample'),
+                              ('cat > /tmp/release.bundle', b'fixture-private-archive-data')]:
+            with self.subTest(command=command), self.policy.terminal_approval_request(waiting=True), patch.object(
+                    bindkit_privilege,'execute_plan',return_value={'exit_code':0,'stdout':'ok','stderr':'',
+                    'started':True,'authenticated':True,'error':None}) as run:
+                result = self.ssh._execute_ssh(args,self.server,command,data,terminal=terminal)
+                self.assertEqual(result.get('exit_code'),0,result)
+                self.assertEqual(result.get('approved_by'),'ai')
+                self.assertEqual(self.policy.get_approval('ssh', result['approval_id'])['status'],'consumed')
+                self.assertEqual(provider.payloads[-1]['command'],command)
+                run.assert_called_once()
+                if data:
+                    self.assertEqual(provider.payloads[-1]['stdin']['bytes'], len(data))
+                    self.assertNotIn(data.decode(), json.dumps(provider.payloads))
+
+    def test_ssh_batch_review_covers_every_step_and_grants_one_use(self):
+        from test_ai import FakeProvider, FakeVault
+        provider = FakeProvider()
+        controller = bindkit_ai.ReviewController(provider=provider, vault=FakeVault())
+        controller.save_config({'mode':'auto','model':'synthetic','scopes':{'ssh':['demo'],'db':[]}})
+        self.review.side_effect = controller.review
+        args = types.SimpleNamespace(name='demo',as_user='root',timeout=5)
+        terminal = Mock(sid='batch-session',root_shell=None)
+        steps = ['cd /srv/app','git pull --ff-only','systemctl restart app','systemctl is-active app']
+        for waiting in [True, False]:
+            with self.policy.terminal_approval_request(waiting=waiting), patch.object(
+                    bindkit_privilege,'execute_plan',return_value={'exit_code':0,'stdout':'ok','stderr':'',
+                    'started':True,'authenticated':True,'error':None}) as run:
+                result = self.ssh._execute_ssh(args,self.server,'',None,steps,terminal)
+                self.assertEqual(result.get('exit_code'),0,result)
+                run.assert_called_once()
+                self.assertEqual(provider.payloads[-1]['commands'],steps)
+                row = self.policy.get_approval('ssh',result['approval_id'])
+                self.assertEqual((row['status'],row['decided_by'],row['consumes_left']),('consumed','ai',0))
+        self.assertEqual(len(provider.payloads),2)
+
+    def test_destructive_targets_are_human_only_before_any_model_or_execution(self):
+        args = types.SimpleNamespace(name='demo',as_user='root',timeout=5)
+        terminal = Mock(sid='critical-session',root_shell=None)
+        for command in ['rm -rf /', '/bin/rm -fr -- /etc/', 'rm --recursive --force /srv/app',
+                        'rm -rf /tmp/../var/lib/mysql', 'rm -rf /tmp/zfsv3/volume/data',
+                        'cd /var/www && rm -rf *', 'find /home -delete', 'wipefs -a /dev/example',
+                        'sh -c "rm -r /opt/site"', 'rm -rf "$DIR"', 'rm -rf /data/uploads',
+                        'sudo rm -rf /', 'rmdir /www/wwwroot', 'mkfs.ext4 /dev/example',
+                        'python3 -c "import shutil; shutil.rmtree(\'/srv/example\')"',
+                        'rm -f /var/lib/mysql/*', 'cat > /dev/sda']:
+            with self.subTest(command=command), patch.object(bindkit_privilege, 'execute_plan') as run:
+                gate = self.ssh._execute_ssh(args,self.server,command,None,terminal=terminal)
+                self.assertEqual(gate.get('ai_review_reason'),'critical_operation',gate)
+                self.assertTrue(gate.get('human_only'))
+                with self.assertRaises(ValueError):
+                    self.policy.approve('ssh',gate['request_id'],decided_by='ai')
+                run.assert_not_called()
+        self.review.assert_not_called()
+
+    def test_sudo_removal_with_no_explicit_target_always_requires_human_or_hard_denial(self):
+        for policy, expected in [('ask',6), ('allow',6), ('deny',5)]:
+            with self.subTest(policy=policy):
+                self.policy.write_policy('ssh',{'version':1,'defaults':{'sudo':policy}})
+                code, response = self.execute('sudo rm -rf /')
+                self.assertEqual(code,expected,response)
+                if code == 6:
+                    self.assertEqual(response['error']['ai_review_reason'],'critical_operation')
+        self.transport.assert_not_called()
+        self.review.assert_not_called()
+
+    def test_critical_batch_and_executable_input_cannot_reach_a_model(self):
+        args = types.SimpleNamespace(name='demo', as_user='root', timeout=5)
+        terminal = Mock(sid='critical-session', root_shell=None)
+        with self.policy.terminal_approval_request(waiting=True), patch.object(bindkit_privilege,'execute_plan') as run:
+            gate = self.ssh._execute_ssh(args,self.server,'',None,['id','rm -rf /var/lib/docker'],terminal)
+            self.assertEqual(gate.get('ai_review_reason'),'critical_operation')
+            self.assertFalse(self.policy.can_grant_agent_root(self.policy.get_approval('ssh',gate['request_id'])))
+            gate = self.ssh._execute_ssh(args,self.server,'bash -s',b'echo fixture',terminal=terminal)
+            self.assertEqual(gate.get('ai_review_reason'),'stdin_requires_human')
+            run.assert_not_called()
+        self.review.assert_not_called()
     def test_unsupported_legacy_privilege_is_rejected_without_transport(self):
         state=self.ssh.load_state(); state['servers']['demo']['sudo_auth']='nopasswd'; self.ssh.save_state(state)
         code,result=self.execute('sudo -i')
@@ -237,7 +328,7 @@ class CLIIntegrationTests(unittest.TestCase):
         self.assertEqual(result,{'users':[{'name':'app','uid':1001,'sensitive':False},{'name':'root','uid':0,'sensitive':True}]})
         self.assertEqual(self.transport.call_args.args[0][-1],'getent passwd')
     def test_security_configuration_operations_never_reach_ai(self):
-        for command in ('cat /etc/sudoers', 'cat /etc/shadow', 'usermod -aG sudo alice', 'cat ~/.bindconsole/ai/config.json', 'cat ~/.ssh/authorized_keys', 'echo x > policy.json', "p''asswd lab", "printf x > /etc/sudo''ers", 'echo x > ~/.ssh/authorized_""keys', 'sh -c id', '$COMMAND id', 'tee /etc/sudo*', 'tee /etc/sudo{ers}', 'tee /etc/sudo?rs'):
+        for command in ('cat /etc/sudoers', 'cat /etc/shadow', 'usermod -aG sudo alice', 'cat ~/.bindconsole/ai/config.json', 'cat ~/.ssh/authorized_keys', 'echo x > policy.json', "p''asswd lab", "printf x > /etc/sudo''ers", 'echo x > ~/.ssh/authorized_""keys', '$COMMAND id', 'tee /etc/sudo*', 'tee /etc/sudo{ers}', 'tee /etc/sudo?rs'):
             code,result=self.execute(command,as_user='root')
             self.assertEqual(code,6,command)
             self.assertEqual(result['error'].get('ai_review_reason'), 'protected_operation')

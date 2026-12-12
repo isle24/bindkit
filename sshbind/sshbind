@@ -50,7 +50,7 @@ from datetime import datetime
 # 路径与常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 BASE_DIR = os.path.join(os.path.expanduser("~"), ".ssh", "sshbind")
 KEYS_DIR = os.path.join(BASE_DIR, "keys")
 STATE_FILE = os.path.join(BASE_DIR, "servers.json")
@@ -2288,6 +2288,9 @@ def cmd_session_close(args):
     return 0
 
 
+_ROOT_LOGIN = re.compile(r"sudo[ \t]+(?:-i|--login)")
+
+
 def cmd_exec(args):
     state = load_state()
     server = state["servers"].get(args.name)
@@ -2337,6 +2340,9 @@ def cmd_exec(args):
         try:
             result = sessions.agent_request("ssh", __file__, args.name, "exec", payload, wait_approval=wait_approval)
         except sessions.SessionError as exc:
+            if exc.code == "UNSUPPORTED_PRIVILEGE" and _ROOT_LOGIN.fullmatch(command) and stdin_data is None and args.as_user in (None, "root"):
+                exc.message = "当前会话由旧版 sshbind 创建，尚不支持 Agent 限时 root。"
+                exc.details["hint"] = "请保留需要的工作目录和环境，待原操作完成后用 sshbind session close " + args.name + " 结束旧会话，再重新申请。"
             return _emit_gate_ssh(args, dict(exc.details or {}, code=exc.code, message=exc.message), command)
     else:
         result = _execute_ssh(args, server, command, stdin_data, batch)
@@ -2345,6 +2351,8 @@ def cmd_exec(args):
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
+        if result.get("agent_root_expires_at") and _ROOT_LOGIN.fullmatch(command):
+            sys.stderr.write("Agent root 授权至 " + result["agent_root_expires_at"] + "，用 exit 提前退出。\n")
         if result["stdout"]: sys.stdout.write(result["stdout"])
         if result["stderr"]: sys.stderr.write(result["stderr"])
         if result.get("error"):
@@ -2370,6 +2378,43 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
                     "message": "批次需指定目标身份和完整命令，最多 128 条、共 64 KiB，且只接受参数内的命令。"}
         source_command = "\n".join("eval " + shlex.quote(c) + " || exit $?" for c in batch)
         command = "\n".join(batch)
+    login = batch is None and bool(_ROOT_LOGIN.fullmatch(command.strip()))
+    requester = 'web' if terminal and mod.operator_owner() else 'ai'
+    agent = terminal and requester == 'ai'
+    if login and (not agent or as_user not in (None, "root") or stdin_data is not None):
+        return {"decision": "deny", "code": "UNSUPPORTED_PRIVILEGE",
+                "message": "请在 Agent 连续会话单独提交 sudo -i，不附带标准输入。逐键交互请使用网页手动终端。"}
+    reason = None
+    if orchestration and mod and requester == 'ai':
+        for step in batch or [command]:
+            reason = orchestration.ssh_review_reason(step, stdin_data) or reason
+            if reason == "critical_operation":
+                break
+    critical = reason == "critical_operation"
+    if agent and terminal.root_shell and as_user in (None, "root") and (critical or not mod.resuming_approval()):
+        if terminal.root_shell.check_alive() is True:
+            if critical:
+                # Scope this one decision to the existing login, never to a fresh root shell.
+                context = {"session_id": terminal.sid, "connection": terminal.binding, "critical": True,
+                           "root_login": terminal.root_shell.root_id, "target_user": "root", "target_uid": 0}
+                if batch:
+                    context.update(operation="sudo_batch", commands=batch)
+                if stdin_data is not None:
+                    context["stdin"] = {"bytes": len(stdin_data), "sha256": hashlib.sha256(stdin_data).hexdigest()}
+                decision = _policy_gate_ssh(args.name, command, context=context)
+                if decision.get("decision") != "allow":
+                    return decision
+            source = "(\n" + source_command + "\n)" if batch else source_command
+            return terminal.run_root(command, source, stdin_data, args.timeout, login=login)
+        terminal.end_root()
+    if login:
+        gate = _policy_gate_ssh(args.name, command, context={"operation": "agent_root", "session_id": terminal.sid,
+            "managed": True, "connection": terminal.binding, "target_user": "root", "target_uid": 0})
+        if gate.get("decision") != "allow":
+            return gate
+        if not gate.get("agent_root_expires_at"):
+            return {"decision": "deny", "code": "AUTHZ_DENIED", "message": "需要明确的 Agent 限时 root 授权。"}
+        return terminal.run_root(command, None, None, args.timeout, login=True, gate=gate)
     plan = None
     context = None
     http_args = None
@@ -2393,7 +2438,7 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
             plan = privilege.build_plan(source_command, server["user"], as_user=as_user, allowed_users=allowed)
             if plan.get("unsupported"):
                 return {"decision": "deny", "code": "UNSUPPORTED_PRIVILEGE",
-                        "message": "请用 --as-user 指定身份与非交互命令，交互式 sudo -i 请在网页终端执行。"}
+                        "message": "请用 --as-user 指定身份，或在 Agent 连续会话单独提交 sudo -i 申请限时 root。"}
             if plan["managed"]:
                 def resolve_uid(target):
                     identity = target[1:] if target.startswith("#") else target
@@ -2412,6 +2457,9 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
             plan = {"isolated": True, "managed": False, "target_user": server["user"], "command": command}
             context = {"managed": False, "reserve": True, "target_user": server["user"],
                        "target_uid": terminal.login_uid, "connection": terminal.binding}
+    if context is None and critical:
+        context = {"connection": orchestration.connection_context(server), "managed": False,
+                   "target_user": server["user"], "target_uid": terminal.login_uid if terminal else None}
     if context is None and orchestration and guarded:
         context = {"connection": orchestration.connection_context(server), "managed": False,
                    "target_user": None, "target_uid": None, "approval_exempt": False}
@@ -2421,23 +2469,32 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
         context.update(operation="sudo_batch", commands=list(batch))
     if terminal and context is not None:
         context["session_id"] = terminal.sid
-    if context is not None and orchestration and batch is None:
-        context["ai_reviewable"] = stdin_data is None and not orchestration.protected_operation(command)
+        if agent and not critical and context.get("target_user") == "root" and context.get("target_uid") == 0:
+            context["agent_root_capable"] = True
+    if context is not None and orchestration:
+        context["critical"] = critical
+        context["ai_reviewable"] = reason is None and requester == 'ai'
     gate_command = "依次执行以下命令，遇错停止" if batch is not None else command
     revision = mod.policy_revision("ssh") if mod and context else None
-    requester = 'web' if terminal and mod.operator_owner() else 'ai'
     gate = _policy_gate_ssh(args.name, gate_command, context=context, requester=requester)
-    if gate and gate.get("decision") == "ask" and mod and orchestration and batch is None:
-        review_context = {"policy_revision": revision, "operation": "as_user" if as_user else "sudo",
+    if gate and gate.get("decision") == "ask" and orchestration and requester == 'ai' and not critical:
+        review_context = {"policy_revision": revision, "operation": "sudo_batch" if batch else "as_user" if as_user else "sudo",
             "resource": {"alias": args.name, "host": server["host"], "port": server["port"], "user": server["user"]},
             "target_user": (plan or {}).get("target_user"), "target_uid": (context or {}).get("target_uid"),
             "effective_level": "sudo", "hard_allowed": True,
-            "protected": not (context or {}).get("ai_reviewable"), "command": command,
-            "protected_reason": "stdin_requires_human" if stdin_data is not None else "protected_operation"}
+            "protected": not (context or {}).get("ai_reviewable"), "protected_reason": reason,
+            **({"commands": batch} if batch else {"command": command})}
+        if stdin_data is not None:
+            review_context["stdin"] = context["stdin"]
         gate = orchestration.review_gate("ssh", gate, review_context, mod,
             lambda: _policy_gate_ssh(args.name, gate_command, context=context, requester=requester))
     if gate and gate.get("decision") in ("deny", "ask"):
         return gate
+    if terminal and gate and gate.get("approved_by") == "ai":
+        terminal.emit("[AI 自动批准 " + gate["consumed_approval"] + "]\r\n")
+    if agent and gate and gate.get("agent_root_expires_at"):
+        source = "(\n" + source_command + "\n)" if batch else plan["command"]
+        return terminal.run_root(command, source, stdin_data, args.timeout, login=False, gate=gate)
     t0 = time.monotonic()
     managed_result = None
     if plan and (plan.get("managed") or plan.get("isolated")):
@@ -2491,6 +2548,8 @@ def _execute_ssh(args, server, command, stdin_data, batch=None, terminal=None):
             rc, out, err = 255, "", "SSH 连接失败，请检查登录凭据与钥匙串；请勿自动重试。\n"
     envelope = {"alias": args.name, "host": server["host"], "user": server["user"], "command": command,
                 "exit_code": rc, "stdout": out, "stderr": err, "duration_ms": int((time.monotonic() - t0) * 1000)}
+    if gate and gate.get("approved_by") == "ai":
+        envelope.update(approved_by="ai", approval_id=gate["consumed_approval"])
     if managed_result and (plan.get("managed") or managed_result.get("error")):
         envelope.update({key: managed_result.get(key) for key in ("started", "authenticated", "error")})
         envelope["target_user"] = plan["target_user"]
@@ -2611,7 +2670,7 @@ def build_parser():
     ex.add_argument("--stdin", action="store_true", help="将标准输入送给远端命令（最多8MiB）")
     ex.add_argument("name", help="服务器别名")
     ex.add_argument("command", nargs=argparse.REMAINDER,
-                    help="要执行的命令（选项须写在别名之前）")
+                    help="要执行的命令。Agent 可单独提交 sudo -i 申请限时 root，exit 提前退出。选项须写在别名之前")
     ex.set_defaults(func=cmd_exec)
 
     session = sub.add_parser("session", help="管理本 agent 的 SSH 会话")

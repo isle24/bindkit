@@ -3,6 +3,7 @@ import ipaddress
 import os
 import re
 import subprocess
+from urllib.parse import urlsplit
 
 
 class GitError(Exception):
@@ -62,7 +63,6 @@ _PATH = r'[A-Za-z0-9._~+\-]+(?:/[A-Za-z0-9._~+\-]+)*/?'
 _HTTPS = re.compile(r'https://(?:(?P<user>' + _USER + r')@)?(?P<host>' + _HOST + r')'
                     r'(?::(?P<port>[0-9]{1,5}))?/(?P<path>' + _PATH + r')')
 _SCP = re.compile(r'(?:(?P<user>' + _USER + r')@)?(?P<host>' + _HOST + r'):(?!:)/?(?P<path>.+)', re.DOTALL)
-_SSH_REASON = '走 SSH key，暂不支持绑定'
 _IPV6_REASON = 'osxkeychain 无法可靠区分 IPv6 字面量，请使用 DNS 主机名'
 _HIDDEN = '（地址已隐藏）'
 
@@ -137,6 +137,43 @@ def safe_https(value):
     raise GitError('GIT_URL_UNSAFE', '该地址无法安全用于 HTTPS 凭据，请检查仓库地址并移除其中的敏感信息')
 
 
+def safe_web(value):
+    if isinstance(value, str) and value.startswith('http://'):
+        safe_https('https://' + value[7:])
+        return value
+    return safe_https(value)
+
+
+def site_address(value):
+    """A site is an origin. Never silently widen a pasted repository path to a site."""
+    if isinstance(value, str) and re.fullmatch(r'(https?|ssh)://[^/@]+/?', value):
+        scheme, authority = value.rstrip('/').split('://', 1)
+        safe_https('https://' + authority + '/probe.git')
+        return scheme + '://' + authority.lower()
+    raise GitError('GIT_SITE_INVALID', '请填写站点地址，例如 https://git.example.com，可带端口，请去掉账号和路径。')
+
+
+def ssh_destination(url):
+    """Return the user, host, explicit port and the path Git passes to OpenSSH."""
+    if not isinstance(url, str) or _display(url) != ('ssh', url, False) or '[' in url:
+        raise GitError('GIT_SSH_URL', '请选择有效的 SSH 远端地址。')
+    if '://' in url:
+        addr = urlsplit(url)
+        path = addr.path[1:] if addr.path.startswith('/~') else addr.path
+        return addr.username, addr.hostname, addr.port, path
+    host, path = url.split(':', 1)
+    user, _, name = host.rpartition('@')
+    return user or None, name.lower(), None, path
+
+
+def account_target(url):
+    if url.startswith(('http://', 'https://')):
+        addr = urlsplit(url)
+        return addr.scheme + '://' + addr.netloc.rsplit('@', 1)[-1].lower(), addr.username
+    user, host, port, _ = ssh_destination(url)
+    return 'ssh://' + host + (':' + str(port) if port else ''), user
+
+
 def _display(value):
     """Return protocol, safe display and whether this may hide an HTTPS credential context."""
     scheme, sep, rest = value.partition('://')
@@ -197,24 +234,24 @@ def _targets(repo, name, keys, rewrites):
                                                    for rule, prefix in rewrites if rule in applicable)
             if custom:
                 reason, opaque = '该远程指定了自定义传输或代理，暂不支持绑定', True
-            elif kind == 'ssh':
-                reason = _SSH_REASON
             elif opaque:
                 reason = '地址含敏感信息或结构不明，已隐藏'
-            elif kind == 'https' and '[' in actual:
-                reason = _IPV6_REASON
+            elif kind in ('http', 'https', 'ssh') and '[' in actual:
+                reason = 'SSH 绑定暂不支持 IPv6 字面量，请使用 DNS 主机名' if kind == 'ssh' else _IPV6_REASON
             elif rewritten:
                 reason = 'Git 的 URL 重写规则作用于此地址，暂不支持绑定'
             elif len(urls) > 1 or len(pushurls) > 1:
                 reason = '此远程配置了多个 fetch 或 push URL，暂不支持绑定'
-            elif kind != 'https':
-                reason = '暂时只支持 HTTPS 远程地址'
+            elif kind not in ('https', 'http', 'ssh'):
+                reason = '只支持 HTTPS、HTTP 和 SSH 远程地址'
             else:
                 reason = ''
             if rewritten and '重写' not in reason:
                 reason += '（Git URL 重写已生效）'
             targets.append(dict(direction=direction, index=index, url=display, protocol=kind,
                                 supported=not reason, reason=reason, opaque=opaque))
+            if not reason:
+                targets[-1]['site'], targets[-1]['username'] = account_target(display)
     return targets
 
 

@@ -44,7 +44,7 @@ DELETE 的 body 会合并 query 参数（例如 ``?delete_key=true`` → ``body[
     POST /api/login                     登录（失败 5 次锁 60s）
     POST /api/logout                    登出
     GET  /api/approvals?status=pending|all
-    POST /api/approvals/<id>/approve    body {consumes?:1..10, ttl_s?:60..86400, note?}
+    POST /api/approvals/<id>/approve    body {consumes?:1..10, ttl_s?:60..86400, note?} or {agent_root_minutes:1..60}
     POST /api/approvals/<id>/reject     body {note?}
     GET  /api/audit?limit=100&tool=ssh|db|all
 
@@ -110,7 +110,7 @@ except ImportError:                     # pragma: no cover - Windows
 # 常量
 # ---------------------------------------------------------------------------
 
-KERNEL_VERSION = "1.5.0"
+KERNEL_VERSION = "1.6.0"
 VERSION = KERNEL_VERSION                      # 兼容别名
 
 ALLOWED_TOOLS = ("ssh", "db")
@@ -1076,9 +1076,13 @@ class ApprovalStore:
         # Targets and notes have already passed the policy's review redaction.
         fields = ("id", "tool", "alias", "action", "target", "requester", "session_id", "status",
                   "created_at", "expires_at", "decided_at", "decided_by", "consumes_left",
-                  "consumed_at", "ttl_s", "note")
+                  "consumed_at", "ttl_s", "note", "agent_root_minutes", "agent_root_ended_at")
         item = {key: ap[key] for key in fields if key in ap}
-        item["human_only"] = bool(ap.get("human_only") or ap.get("action") in ("sudo_batch", "terminal_open"))
+        item["human_only"] = bool(ap.get("human_only") or ap.get("action") in ("terminal_open", "agent_root")
+                                  or (ap.get("action") == "sudo_batch" and not ap.get("single_use")))
+        candidate = getattr(policy_module, "can_grant_agent_root", None)
+        if ap.get("status") == "pending" and candidate and candidate(ap):
+            item["can_grant_agent_root"] = True
         if ap.get("single_use"):
             item["single_use"] = True
         feedback = getattr(policy_module, "ai_review_feedback", None)
@@ -1231,6 +1235,9 @@ class ApprovalStore:
     def decide(self, approval_id, approve, body, session=None):
         _validate_approval_id(approval_id)
         app = self.app
+        grant = "agent_root_minutes" in body
+        if grant and (not approve or app.tool != "ssh" or app.policy_module is None):
+            raise ConsoleError("INVALID_PARAM", "限时 root 仅用于 SSH Agent 提权审批。")
         if app.policy_module is not None:
             consumes = _int_param(body, "consumes", 1, APPROVAL_CONSUMES_MIN,
                                   APPROVAL_CONSUMES_MAX)
@@ -1240,7 +1247,10 @@ class ApprovalStore:
                 raise ConsoleError("INVALID_PARAM", "note 必须是字符串")
             note = _truncate(note, AUDIT_TARGET_TRUNCATE) if note is not None else None
             try:
-                if session is not None:
+                if grant:
+                    binding = (session["alias"], session["id"]) if session is not None else None
+                    result = app.policy_module.approve_agent_root(approval_id, body["agent_root_minutes"], binding)
+                elif session is not None:
                     result = app.policy_module.decide_terminal_approval(
                         app.tool, approval_id, session["id"], session["alias"], approve)
                 elif approve:

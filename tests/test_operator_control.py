@@ -77,6 +77,88 @@ class OperatorControl(unittest.TestCase):
     def transcript(self, path):
         return base64.b64decode(self.owner.get(path + '/output').data['data']).decode()
 
+    def test_agent_sudo_login_waits_for_human_and_keeps_root_until_revoked(self):
+        self.console('ssh')
+        sid = self.ssh('export BEFORE_LOGIN=ordinary')['session_id']
+        path = '/api/terminals/' + sid + '/approvals'
+        request = self.ssh('sudo -i', rc=6)
+        rid = request['error']['request_id']
+        self.assertEqual(request['error']['ai_review_reason'], 'agent_root')
+        approval, = self.owner.get(path).data['approvals']
+        self.assertEqual(approval['id'], rid)
+        self.assertTrue(approval['human_only'] and approval['can_grant_agent_root'])
+        with self.assertRaises(ValueError):
+            self.fixture.policy.approve('ssh', rid, decided_by='ai')
+        approve = path + '/' + rid + '/approve'
+        self.assertEqual(self.owner.post(approve, {'resume': False}).status, 400)
+        for bad in (True, 0, 61, '5'):
+            self.assertEqual(self.owner.post(approve, {'resume': False, 'agent_root_minutes': bad}).status, 400)
+        cmd = [sys.executable, str(ROOT / 'sshbind/sshbind'), 'exec', '--json', '--wait-approval', '6', 'demo', 'sudo -i']
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            self.assertIn(rid, proc.stderr.readline())
+            decision = self.owner.post(approve, {'resume': False, 'agent_root_minutes': 5})
+            self.assertEqual(decision.status, 200, decision.text)
+            result = json.loads(proc.communicate(timeout=8)[0])
+        self.assertEqual((result['exit_code'], result['target_user'], result['session_id']), (0, 'root', sid))
+        self.assertTrue(result['persistent_shell'])
+        self.assertEqual(self.state(sid)['control_state'], 'available')
+        self.assertEqual(decision.data['approval']['ttl_s'], 300)
+        until = decision.data['approval']['expires_at']
+        self.assertEqual(result['agent_root_expires_at'], until)
+        self.assertEqual(self.ssh('sudo -i')['agent_root_expires_at'], until)
+        first = self.ssh('cd "$HOME" && export INNER=yes && echo "$$"')
+        second = self.ssh('echo "$$:$FIXTURE_LEVEL:$INNER:$BEFORE_LOGIN:$PWD"')
+        self.assertEqual(second['stdout'], first['stdout'].strip() + ':root:yes::' + str(self.fixture.home) + '\n')
+        self.assertEqual(second['agent_root_expires_at'], until)
+        self.assertEqual(self.owner.get(path).data['approvals'][0]['status'], 'consumed')
+        self.assertEqual(self.ssh('sudo id -u')['stdout'], '0\n')
+        self.assertIn('[root]', self.transcript('/api/terminals/' + sid))
+        revoke = path + '/' + rid + '/revoke'
+        self.assertEqual(self.owner.post(revoke, {}, csrf=None).status, 403)
+        self.assertEqual(self.owner.post(revoke, {}).status, 200)
+        self.assertEqual(self.owner.get(path).data['approvals'], [])
+        self.assertEqual(self.ssh('echo "$BEFORE_LOGIN:$INNER"')['stdout'], 'ordinary:\n')
+        self.assertEqual(self.ssh('sudo id -u', rc=6)['error']['code'], 'APPROVAL_REQUIRED')
+
+    def test_timed_root_is_an_explicit_choice_on_agent_root_commands_only(self):
+        self.console('ssh')
+        request = self.ssh('sudo id -u', rc=6)
+        path = '/api/approvals/' + request['error']['request_id'] + '/approve'
+        reply = self.owner.post(path, {'agent_root_minutes': 3})
+        self.assertEqual(reply.status, 200, reply.text)
+        self.assertEqual(reply.data['approval']['ttl_s'], 180)
+        self.assertEqual(self.ssh('sudo id -u')['stdout'], '0\n')
+        self.assertEqual(self.ssh('id -u')['stdout'], '0\n')
+        self.ssh('exit')
+        self.assertEqual(self.ssh('id -u')['stdout'], '1001\n')
+        other = self.ssh('sudo -u other id', rc=6)['error']['request_id']
+        rejected = self.owner.post('/api/approvals/' + other + '/approve', {'agent_root_minutes': 3})
+        self.assertEqual(rejected.status, 400, rejected.text)
+        single = self.ssh('sudo id -u', rc=6)['error']['request_id']
+        self.assertEqual(self.owner.post('/api/approvals/' + single + '/approve', {'ttl_s': 300}).status, 200)
+        self.ssh('sudo id -u')
+        self.assertEqual(self.ssh('id -u')['stdout'], '1001\n')
+
+    def test_revoking_busy_root_closes_its_channel_without_replaying_the_command(self):
+        self.console('ssh')
+        request = self.ssh('sudo -i', rc=6)
+        url = '/api/terminals/' + request['session_id'] + '/approvals/' + request['error']['request_id']
+        grant = {'resume': False, 'agent_root_minutes': 5}
+        self.assertEqual(self.owner.post(url + '/approve', grant).status, 200)
+        self.ssh('sudo -i')
+        marker = self.fixture.home / 'root-command'
+        with ThreadPoolExecutor() as executor:
+            task = executor.submit(self.ssh, 'echo once >> "$HOME/root-command"; sleep 10', 255)
+            deadline = time.monotonic() + 4
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertEqual(self.owner.post(url + '/revoke', {}).status, 200)
+            result = task.result(timeout=4)
+        self.assertIsNone(result['started'])
+        self.assertEqual(result['error']['code'], 'AGENT_ROOT_ENDED')
+        self.assertEqual(marker.read_text(), 'once\n')
+        self.assertEqual(self.ssh('id -u')['stdout'], '1001\n')
+
     def test_authenticated_exclusive_writer_preserves_the_original_ssh_shell(self):
         self.console('ssh')
         sid = self.ssh('cd "$HOME" && export BK_FROM_AGENT=agent')['session_id']

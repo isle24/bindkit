@@ -13,7 +13,7 @@ It runs on macOS and Linux with Python 3.9+; the core has no pip dependencies.
 |---|---|
 | `sshbind` | Web 密码登录与钥匙串保存，私钥/SSH agent 认证，显式公钥绑定，会话导入，远程执行 |
 | `dbbind` | MySQL、PostgreSQL、SQLite；配置文件管理；结构查询、SQL 执行、导出 |
-| Web 控制台 | SSH 交互终端、SQL 查询、agent 会话实时观看、接管与回放、连接管理、审批和审计，以及 macOS 上的 HTTPS Git 远端账号绑定 |
+| Web 控制台 | SSH 交互终端、SQL 查询、agent 会话实时观看、接管与回放、连接管理、审批和审计，以及 macOS 上的 SSH、HTTPS、HTTP Git 远端账号绑定 |
 
 ## 一键安装
 
@@ -55,7 +55,7 @@ bash install-bindkit.sh
 安装指定版本 / 从源码安装：
 
 ```bash
-curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.5.0/install.sh | bash
+curl -fsSL https://github.com/isle24/bindkit/releases/download/v1.6.0/install.sh | bash
 # 或下载/clone 本仓库后：
 bash install.sh
 ```
@@ -100,7 +100,9 @@ sudo 优先使用单独保存的密码。没有单独配置时，受管执行会
 
 ### Git 远端（macOS）
 
-在现有控制台打开 **Git 远端**，添加已 clone 仓库的工作树根目录，选择要绑定的非默认 HTTPS 目标和用户名，预览影响范围后确认。复制首次认证命令到本机终端，由本人输入 Git 服务允许的密码或 Token。凭据只由 Git 的 osxkeychain 保存在系统钥匙串。
+在本机控制台打开 **Git 远端**，点 **添加站点账号**，填写协议、主机、端口和用户名，由本人保存密码或令牌。添加已有仓库的工作树根目录，点 **配置绑定**，核对目标和账号后确认。也可以直接在绑定确认页保存凭据。每个仓库只需配置一次，绑定后照常使用 `git fetch`、`git pull` 和 `git push`。
+
+HTTPS 和 HTTP 使用 macOS 钥匙串。HTTP 明文传输凭据，需单独确认。SSH 默认使用密钥，支持指定私钥文件或使用 ssh-agent。开启了 SSH 密码认证的服务器也可选 **SSH 登录密码**，此功能需要安装可选集成运行时。网站令牌和 SSH 密码分开保存。
 
 控制台关闭后，终端和同一 macOS 用户的本机 Codex 仍可直接使用标准 Git。页面提供只读测试和解绑。请用需要认证的私有测试仓库完成无交互读取验收，公开仓库可能匿名可读。详见 [从添加仓库到 Codex 验证与解绑](docs/git-remotes.md)。
 
@@ -120,7 +122,21 @@ sshbind session close demo-server
 dbbind session close demo-mysql
 ```
 
-批次里的每个参数是一条完整命令。`ask` 策略下，一次人工决定覆盖按顺序列出的命令。执行遇错即停，已经完成的步骤仍然生效。
+批次里的每个参数是一条完整命令。`ask` 策略下，一次审批覆盖按顺序列出的命令。执行遇错即停，已经完成的步骤仍然生效。
+
+### 给 Agent 临时授权 root
+
+需要根据输出连续操作时，让 Agent 在同一聊天中执行以下命令。
+
+```bash
+sshbind exec --json --wait-approval 120 demo-server 'sudo -i'
+sshbind exec --json demo-server 'id -u'
+sshbind exec --json demo-server 'exit'
+```
+
+在「SSH 终端」或「审批中心」点「授权 Agent 限时 root…」，确认时长，默认 5 分钟，可选 1 至 60 分钟。计时从批准时开始。无需接管输入，原调用会继续。也可以在 Agent 的 root 命令或批次上选择同一授权，点「批准一次」仍只放行原操作。
+
+授权期间，该会话默认以 root 执行后续命令并保留目录和环境。删除重要目录等极高风险操作仍需单独确认。点「撤销 Agent root」、执行 `exit` 或到期后恢复原登录身份。详见 [SSH 授权与使用限制](docs/sshbind.md#agent-限时-root)。
 
 服务器页的「导入会话」支持多选文件、整个会话目录、Xshell `.xsh`（含 UTF-16）、ZIP 格式 `.xts` 导出包、FinalShell SSH JSON、OpenSSH config。
 每批最多 1024 个文件/会话、总计 16 MiB，按每十条显示进度和结果。已有别名不会被覆盖。
@@ -189,6 +205,7 @@ sshbind exec --json --as-user app demo-server 'id'
 认证阶段已明确失败时可再次使用同一批准；执行状态未知时不会自动重试。
 
 「AI 审批」页可配置 OpenAI-compatible 地址、模型、API key 和精确别名范围。默认关闭，支持仅建议和自动审批。
+选择「自动审批」后，所选 SSH 服务器的常规提权命令、运维脚本、整批操作和简单文件上传可由独立 AI 审核。批准后在原调用执行一次，终端显示「AI 自动批准」，JSON 返回 `approved_by` 和 `approval_id`。删除重要目录等极高风险操作需要本人确认，即使在限时 root 会话内也会单独申请。
 API key 只存系统钥匙串；只发送脱敏的本次命令/SQL 与必要目标信息，不发送执行 agent 的对话或凭据。
 后台审核进程独立运行，关闭网页后仍有效；CLI 最多等待约 20 秒，自动批准后在同一次调用继续。
 超时、模型出错、格式无效、人工已处理或配置变化会回到人工审批。AI 不得越过硬拒绝、SQL 上限、白名单和写入参数。
@@ -199,7 +216,7 @@ API key 只存系统钥匙串；只发送脱敏的本次命令/SQL 与必要目�
 
 **策略识别是协作守卫，不是隔离沙箱。** 能改本地策略/调用原生客户端的进程仍有操作系统权限；
 生产隔离应同时使用独立数据库账号、sudoers 和独立 OS 用户。SQL 识别有保守误报，不能作为完整 SQL 解析器。
-未配置 SSH 策略时，agent 连续会话中的提权、整批命令和网页手动终端默认申请人工审批。传统单次 CLI 命令沿用已有行为。可以在控制台为每台服务器保存策略。
+未配置 SSH 策略时，agent 连续会话中的提权和整批命令默认申请审批，网页手动终端需要本人批准。传统单次 CLI 命令也会对识别出的极高风险操作申请确认。可以在控制台为每台服务器保存策略。
 
 ## 从另一台电脑临时导入
 

@@ -1,4 +1,4 @@
-"""Read-only Git HTTPS checks. Credentials pass directly between Git and its native helper."""
+"""Native macOS Git credential storage and isolated, read-only Git checks."""
 import ctypes
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from bindkit_git_repo import GitError, resolve_git, safe_https, safe_username
+from bindkit_git_repo import GitError, resolve_git, safe_web, safe_username
 
 
 _SYSTEM_PATH = '/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin'
@@ -36,14 +36,14 @@ _READ_ONLY_HELPER = '''!f() {
 }; f'''
 
 _FAILURES = {
-    'credentials_missing': '钥匙串未提供该账号的凭据。请在个人终端用原生 Git 登录后再测试。',
+    'credentials_missing': '钥匙串未提供该账号的凭据。请更新密码或令牌后再测试。',
     'auth_or_access_denied': '认证失败，或该账号无权读取仓库。请核对仓库地址、账号、凭据有效期和读取权限。',
     'forbidden': '远端拒绝了读取请求（HTTP 403）。请检查账号权限和服务端访问策略。',
     'network_error': '无法连接 Git 远端。请检查主机名、端口、网络和 VPN。',
     'tls_error': 'HTTPS 安全连接失败。请检查服务端证书、证书链和系统信任设置。',
     'timeout': '读取测试超时且已停止。请检查网络和钥匙串访问权限。',
     'keychain_unavailable': 'Git 无法读取钥匙串。请检查钥匙串是否已解锁，并允许原生 Git 助手访问。',
-    'read_error': 'Git 未能完成读取。请检查远端 HTTPS 地址是否正确，是否需要重定向。',
+    'read_error': 'Git 未能完成读取。请检查远端地址是否正确，是否需要重定向。',
 }
 
 
@@ -155,6 +155,26 @@ def require_keychain(repo=None) -> None:
         raise GitError('keychain_unavailable', '无法准备 Git 钥匙串检查。请检查本机临时目录权限。', 503) from None
 
 
+def store_web(repo, site, username, password, path=''):
+    """Write only to the trusted native helper. Its stdin uses Git's line protocol."""
+    scheme, host = site.split('://')
+    fields = ['protocol=' + scheme, 'host=' + host, 'username=' + username]
+    if path:
+        fields.append('path=' + path)
+    fields.append('password=' + password)
+    try:
+        with tempfile.TemporaryDirectory(prefix='bindkit-git-') as directory:
+            home = Path(directory)
+            env = _environment(home)
+            _, helper = _keychain_tools(home, env, repo, for_store=True)
+            env['HOME'] = str(Path.home())
+            subprocess.run([helper, 'store'], input=('\n'.join(fields) + '\n\n').encode(),
+                           env=env, cwd=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise GitError('GIT_STORE_FAILED', '凭据未能保存到 macOS 钥匙串，请检查解锁状态和写入权限。', 503) from None
+
+
 def _failure(stderr):
     # LC_ALL=C makes Git's diagnostics stable. Never expose remote text, URLs, refs, or stderr.
     diag = b'\n'.join(line.lower() for line in stderr.splitlines()
@@ -185,12 +205,13 @@ def _failure(stderr):
 def test_read(repo: str, url: str, username: str, use_http_path: bool) -> dict:
     """Test only upload-pack reference advertisement, within the chosen repository's working directory."""
     try:
-        url, username = safe_https(url), safe_username(username)
+        url, username = safe_web(url), safe_username(username)
         if urlsplit(url).username not in (None, username):
             raise GitError('username_conflict', '远端 URL 中的用户名与所选账号不一致。请先核对账号。')
         with tempfile.TemporaryDirectory(prefix='bindkit-git-') as directory:
             home = Path(directory)
             env = _environment(home)
+            env['GIT_ALLOW_PROTOCOL'] = urlsplit(url).scheme
             git, helper = _keychain_tools(home, env, repo)
             # An explicit, empty Git directory prevents the selected repository's arbitrary config
             # from controlling the network process, while preserving its actual working directory.
@@ -226,3 +247,27 @@ def test_read(repo: str, url: str, username: str, use_http_path: bool) -> dict:
     except OSError:
         code = 'read_error'
     return {'status': code, 'message': _FAILURES[code], 'readable': False}
+
+
+def test_ssh(repo, url, command):
+    try:
+        with tempfile.TemporaryDirectory(prefix='bindkit-git-') as directory:
+            home = Path(directory)
+            env = _environment(home)
+            env.update(GIT_ALLOW_PROTOCOL='ssh', GIT_SSH_VARIANT='ssh', GIT_SSH_COMMAND=command)
+            if os.environ.get('SSH_AUTH_SOCK'):
+                env['SSH_AUTH_SOCK'] = os.environ['SSH_AUTH_SOCK']
+            rc, _, err, _ = _run([resolve_git(repo), 'ls-remote', '--quiet', '--', url],
+                                 home, env, _READ_TIMEOUT)
+            if not rc:
+                return dict(status='readable', readable=True, message='SSH 远端可读。未测试推送权限。')
+            if b'Host key verification failed' in err or b'REMOTE HOST IDENTIFICATION HAS CHANGED' in err:
+                return dict(status='host_key', readable=False, message='主机密钥未知或已更改，请在本机核实 SSH 主机指纹后重试。')
+            if b'Permission denied' in err or b'BindKit:' in err:
+                return dict(status='ssh_auth', readable=False, message='SSH 认证失败。请核对登录名、公钥登记、钥匙串或服务端是否支持 SSH 密码。')
+            code = _failure(err)
+    except subprocess.TimeoutExpired:
+        code = 'timeout'
+    except OSError:
+        code = 'read_error'
+    return dict(status=code, readable=False, message=_FAILURES[code])
