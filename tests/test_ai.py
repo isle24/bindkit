@@ -123,6 +123,22 @@ class AITests(unittest.TestCase):
         self.enable(); self.provider.hook = lambda: time.sleep(.12)
         self.assertEqual(self.review(timeout=.02)['decision'], 'human')
         time.sleep(.15); self.assertFalse(self.policy.calls)
+
+    def test_result_waiting_in_queue_after_deadline_cannot_decide(self):
+        self.enable()
+        # The waiter can resume after the provider has already filled the queue.
+        with mock.patch.object(self.ai, 'time', wraps=time) as clock:
+            def complete_late():
+                clock.monotonic.return_value = 121.0
+            self.provider.hook = complete_late
+            for decision in ('approve', 'reject'):
+                with self.subTest(decision=decision):
+                    self.policy = FakePolicy()
+                    clock.monotonic.return_value = 100.0
+                    self.provider.response['decision'] = decision
+                    self.assertEqual(self.review(timeout=20), {'decision': 'human', 'reason': 'review_timeout'})
+                    self.assertFalse(self.policy.calls)
+
     def test_redaction_and_allowlisted_context_only(self):
         self.enable(); self.ctx.update(command="PASSWORD='top-secret' curl -H 'Authorization: Bearer bearer-secret'", password='field-secret', chat_history=['chat-secret'])
         self.review(); text = json.dumps(self.provider.payloads)

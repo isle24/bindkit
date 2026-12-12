@@ -245,12 +245,13 @@ class ReviewController:
                     return _human('review_context_changed')
             snapshot = _canonical(approval)
             timeout = max(.01, min(60, float(timeout)))
+            deadline = time.monotonic() + timeout
             result_queue = queue.Queue(maxsize=1)
             def call():
                 try: result_queue.put((True, self.provider(config).review(payload, timeout)))
                 except Exception: result_queue.put((False, None))
             threading.Thread(target=call, daemon=True).start()
-            try: ok, result = result_queue.get(timeout=timeout)
+            try: ok, result = result_queue.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty: return _human('review_timeout')
             if not ok: return _human('model_provider_unavailable')
             if not isinstance(result, dict) or set(result) != {'decision', 'reason'} or result['decision'] not in ('approve', 'reject', 'human') or not isinstance(result['reason'], str) or len(result['reason']) > 1000:
@@ -261,6 +262,9 @@ class ReviewController:
                 if not active: return _human('review_cancelled')
                 if self._config() != config or policy_revision(policy_module, tool) != revision or _canonical(policy_module.get_approval(tool, request_id)) != snapshot:
                     return _human('review_context_changed')
+                # A queued response can outlive the timeout if this thread was
+                # descheduled or had to wait for the decision locks.
+                if time.monotonic() >= deadline: return _human('review_timeout')
                 if config['mode'] == 'suggest': return _human('suggestion_only', suggestion=decision)
                 if decision == 'human': return _human('model_requested_human')
                 kwargs = dict(note='Independent AI review', decided_by='ai', expected_fingerprint=context['fingerprint'], expected_policy_revision=revision)

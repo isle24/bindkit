@@ -4,6 +4,7 @@
 
 - Let an agent request a timed root session with `sudo -i`. A human chooses 1 to 60 minutes, with 5 minutes selected by default. Critical deletions still require individual confirmation.
 - Allow the configured independent AI reviewer to approve routine SSH administration and batches automatically. Show the reviewer and explain when human confirmation is needed.
+- Discard late AI decisions even if a response reached the queue before the waiting process resumed.
 - Support SSH key and password authentication for Git remotes on macOS. Save website credentials in the system Keychain from the local console and reuse them across explicitly bound checkouts. Plain HTTP requires confirmation.
 - Verify timed approval and revocation using isolated SSH sessions, and test noninteractive Git reads using loopback HTTP, HTTPS and SSH fixtures with simulated credential storage.
 
