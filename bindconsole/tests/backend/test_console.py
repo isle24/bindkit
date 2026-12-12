@@ -1928,14 +1928,19 @@ class LanModeTests(ApiAssertionsMixin, unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class SessionExpiryTests(KernelTestCase):
-    AUTO_SETUP = True
-    AUTO_LOGIN = True
     SESSION_TTL_S = 1
 
     def test_session_expires(self):
-        self.assertEqual(self.client.get("/api/servers").status, 200)
-        time.sleep(1.4)
-        self.assert_error(self.client.get("/api/servers"), "AUTH_REQUIRED", 401)
+        # Tokens record whole seconds. Fix the issue time so even a slow
+        # runner checks both sides of the same expiration boundary.
+        start = int(time.time())
+        with mock.patch.object(bc, "time", wraps=time) as clock:
+            clock.time.return_value = start
+            self.login()
+            clock.time.return_value = start + 0.999
+            self.assertEqual(self.client.get("/api/servers").status, 200)
+            clock.time.return_value = start + 1
+            self.assert_error(self.client.get("/api/servers"), "AUTH_REQUIRED", 401)
 
 
 class RequestLimitsTests(KernelTestCase):
